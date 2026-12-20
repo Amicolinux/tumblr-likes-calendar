@@ -1,9 +1,27 @@
 /*
- * Tumblr Likes Calendar  —  v0.4.1
+ * Tumblr Likes Calendar  —  v0.5.0
  * --------------------------------
  * Runs in the MAIN world (page context) so it can use window.tumblr.apiFetch,
  * the authenticated fetch helper Tumblr exposes to extensions. No API key,
  * no OAuth: it piggybacks on your logged-in session.
+ *
+ * What's new in 0.5.0:
+ *   - Followed blogs get their own heatmap calendar ("Post calendar"): one
+ *     grid per year of the indexed posts, by publication date. Click a day to
+ *     list that day's posts with thumbnails, right in the panel.
+ *   - Every post in a day list (likes and followed blogs) has an
+ *     "Open on Tumblr ↗" link to the post itself. Clicking a day still lists
+ *     it in the panel: there is no reliable Tumblr URL for a whole day.
+ *   - New "Help" tab: how to report a bug (GitHub issue, or email without a
+ *     GitHub account) and a local diagnostic report (versions, record counts,
+ *     scan progress, errors of this session) to download or copy. It contains
+ *     no tags, blog names or post content, and is never sent anywhere.
+ *   - The gallery shows "Loading…" while it loads and ignores a filter that
+ *     has already been replaced by a newer one.
+ *   - The likes download retries temporary errors (e.g. rate limits) with a
+ *     growing pause, and stops at once if the Tumblr session has expired.
+ *   - Image and post addresses are checked when they are saved, not only when
+ *     they are shown.
  *
  * What's new in 0.4.1:
  *   - The gallery is now virtualized: it can show ALL your liked images, not
@@ -54,6 +72,9 @@
   if (window.__tumblrLikesCalendarLoaded) return;
   window.__tumblrLikesCalendarLoaded = true;
 
+  // Keep in step with manifest.json "version" (tests/e2e.cjs checks it): a
+  // MAIN-world content script cannot read the manifest at runtime.
+  const TLC_VERSION = '0.5.0';
   const LEGACY_CACHE_KEY = 'tlc:cache:v1';  // v0.1.x localStorage key (per-day counts only)
   const DB_NAME = 'TumblrLikesCalendar';
   const DB_VERSION = 2;                 // bumped for the followed-blogs stores
@@ -86,10 +107,18 @@
   // The ONLY gate for Tumblr-supplied URLs before they reach href/src (trap #5):
   // http(s) or protocol-relative "//host/..." pass; javascript:, data:, relative
   // paths, non-strings → ''. Callers skip the attribute when it returns ''.
-  const SAFE_URL_RE = /^(https?:)?\/\//i;
+  const isHttpUrl = (u) => typeof u === 'string' && /^(https?:)?\/\//i.test(u);
   const safeUrl = (u) => {
     const s = typeof u === 'string' ? u.trim() : '';
-    return SAFE_URL_RE.test(s) ? s : '';
+    return isHttpUrl(s) ? s : '';
+  };
+  // Post permalink at parse time: a Tumblr-supplied URL only if it passes
+  // isHttpUrl; a missing one falls back to https://<blog>.tumblr.com/post/<id>,
+  // an unsafe one is dropped ('' = no link) rather than replaced.
+  const parsePostUrl = (post, blog, id) => {
+    const raw = post.postUrl || post.post_url;
+    if (raw) return safeUrl(raw);
+    return blogUrl(blog, `/post/${encodeURIComponent(id)}`);
   };
   // https://<blog>.tumblr.com[path] only for a plain Tumblr blog name: a name
   // like "evil.com/x" would otherwise move the link to another host. '' if not.
@@ -97,6 +126,35 @@
   const BLOG_PREFIX_HINT = 'Type a blog name after “blog:”, e.g. blog:staff (blog names are case-sensitive).';
   const blogUrl = (blog, path = '') =>
     (typeof blog === 'string' && BLOG_NAME_RE.test(blog)) ? `https://${blog}.tumblr.com${path}` : '';
+
+  // ---- session error log (for the diagnostic report) ---------------------
+  // In memory only, capped. Messages are scrubbed of URLs and blog names so the
+  // report can be attached to a public bug report.
+  const ERROR_LOG_MAX = 50;
+  const errorLog = [];
+  function errStatus(err) {
+    if (!err || typeof err !== 'object') return null;
+    const cands = [err.status, err.statusCode, err.response && err.response.status,
+      err.meta && err.meta.status, err.response && err.response.meta && err.response.meta.status];
+    for (const c of cands) { const n = Number(c); if (Number.isInteger(n) && n > 0) return n; }
+    return null;
+  }
+  function scrubMessage(msg) {
+    return String(msg == null ? '' : msg)
+      .replace(/\/v2\/blog\/[^/\s?]+/g, '/v2/blog/<blog>')
+      .replace(/(https?:)?\/\/[^\s"')]+/gi, '<url>')
+      .slice(0, 300);
+  }
+  function logError(where, err) {
+    errorLog.push({
+      at: new Date().toISOString(),
+      where,
+      status: errStatus(err),
+      msg: scrubMessage(err && err.message ? err.message : err),
+    });
+    if (errorLog.length > ERROR_LOG_MAX) errorLog.splice(0, errorLog.length - ERROR_LOG_MAX);
+  }
+  const errText = (err) => (err && err.message ? err.message : String(err));
 
   // ---- IndexedDB layer ----------------------------------------------------
   let _dbPromise = null;
@@ -190,9 +248,10 @@
     return out;
   }
 
-  // All likes liked on a given LOCAL day (dayKey 'YYYY-MM-DD'), newest-first.
-  // Uses the same local-day bucketing as the heatmap, so counts match exactly.
-  async function postsByDay(key) {
+  // All records of `store` (likes by default) whose ts falls on a given LOCAL
+  // day (dayKey 'YYYY-MM-DD'), newest-first. Same local-day bucketing as the
+  // heatmaps, so the counts match exactly (trap #2).
+  async function postsByDay(key, store = STORE_POSTS) {
     const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(key || ''));
     if (!m) return [];
     const start = new Date(+m[1], +m[2] - 1, +m[3], 0, 0, 0, 0);
@@ -200,8 +259,8 @@
     const lo = Math.floor(start.getTime() / 1000);
     const hi = Math.floor(end.getTime() / 1000);   // exclusive upper bound
     const db = await openDB();
-    const tx = db.transaction(STORE_POSTS, 'readonly');
-    const idx = tx.objectStore(STORE_POSTS).index('ts');
+    const tx = db.transaction(store, 'readonly');
+    const idx = tx.objectStore(store).index('ts');
     const out = await reqDone(idx.getAll(IDBKeyRange.bound(lo, hi, false, true)));
     out.sort((a, b) => (b.ts || 0) - (a.ts || 0));
     return out;
@@ -282,6 +341,28 @@
     return _distinctFollowedTags;
   }
 
+  // Heatmap data for the followed-blogs store, shaped like the likes meta
+  // ({total, counts, minTs, maxTs}). One getAll() + in-memory bucketing by
+  // LOCAL day (traps #2 and #4). Records without a usable timestamp (ts 0)
+  // are left out: they would otherwise open a 1970 grid.
+  async function followedHeatmapData() {
+    const db = await openDB();
+    const tx = db.transaction(STORE_FOLLOWED, 'readonly');
+    const all = await reqDone(tx.objectStore(STORE_FOLLOWED).getAll());
+    const counts = Object.create(null);
+    let total = 0, minTs = Infinity, maxTs = -Infinity;
+    for (const r of all) {
+      const ts = r && Number(r.ts);
+      if (!ts || !isFinite(ts) || ts <= 0) continue;
+      const k = dayKey(new Date(ts * 1000));
+      counts[k] = (counts[k] || 0) + 1;
+      total += 1;
+      if (ts < minTs) minTs = ts;
+      if (ts > maxTs) maxTs = ts;
+    }
+    return { total, counts, minTs: total ? minTs : null, maxTs: total ? maxTs : null };
+  }
+
   async function followedByTag(tag) {
     const key = normTag(tag);
     if (!key) return [];
@@ -312,12 +393,23 @@
     return res || [];
   }
 
+  // Record count of every store (one count() each, no data read) + DB version.
+  async function storeCounts() {
+    const db = await openDB();
+    const names = Array.from(db.objectStoreNames);
+    const out = { version: db.version, stores: {} };
+    if (!names.length) return out;
+    const tx = db.transaction(names, 'readonly');
+    for (const n of names) out.stores[n] = await reqDone(tx.objectStore(n).count());
+    return out;
+  }
+
   // ---- post parsing (shared) ---------------------------------------------
   function pickImageFromMedia(media) {
     if (!Array.isArray(media) || !media.length) return null;
     let best = null;
     for (const m of media) {
-      if (!m || !m.url) continue;
+      if (!m || !isHttpUrl(m.url)) continue;   // javascript:/data: never stored
       if (!best || (m.width || 0) > (best.width || 0)) best = m;
     }
     return best ? best.url : null;
@@ -340,8 +432,8 @@
       for (const ph of photos) {
         if (!ph) continue;
         const os = ph.originalSize || ph.original_size;
-        if (os && os.url) urls.add(os.url);
-        else if (ph.url) urls.add(ph.url);
+        if (os && isHttpUrl(os.url)) urls.add(os.url);
+        else if (isHttpUrl(ph.url)) urls.add(ph.url);
       }
     }
     collectFromBlocks(post.content, urls);
@@ -382,7 +474,7 @@
       tags: norm,
       tagsRaw: display,
       images: extractImages(post),
-      postUrl: post.postUrl || post.post_url || blogUrl(blog, `/post/${encodeURIComponent(id)}`),
+      postUrl: parsePostUrl(post, blog, id),
       summary: (post.summary || '').slice(0, 200),
     };
   }
@@ -420,7 +512,7 @@
       tags: norm,
       tagsRaw: display,
       images,
-      postUrl: post.postUrl || post.post_url || blogUrl(blog, `/post/${encodeURIComponent(id)}`),
+      postUrl: parsePostUrl(post, blog, id),
       summary: (post.summary || '').slice(0, 200),
     };
   }
@@ -506,7 +598,7 @@
       .tlc-rblog-link { cursor: pointer; }
       .tlc-rblog-link:hover { color: #9ec7ff; text-decoration: underline; }
       .tlc-rdate { color: #8ea0b5; font-size: 12px; }
-      .tlc-ropen { margin-left: auto; }
+      .tlc-ropen { margin-left: auto; text-decoration: none; white-space: nowrap; }
       .tlc-rsummary { color: #c3cedb; margin: 3px 0 5px; overflow: hidden;
         display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
       .tlc-rtags { display: flex; flex-wrap: wrap; gap: 5px; }
@@ -608,6 +700,18 @@
         color: #9fb0c3; font-size: 12px; }
       .tlc-legend .tlc-cell { cursor: default; }
       .tlc-empty { color: #9fb0c3; padding: 20px 0; }
+      .tlc-dayhint { color: #8ea0b5; font-size: 12px; margin: -8px 0 6px; }
+
+      /* help tab */
+      .tlc-h3 { margin: 6px 0 6px; font-size: 15px; font-weight: 700; color: #e8ecf1; }
+      .tlc-help-p { margin: 0 0 10px; color: #c3cedb; }
+      .tlc-help-p a { color: #7fb2ff; }
+      .tlc-help-muted { color: #9fb0c3; font-size: 13px; }
+      .tlc-report {
+        width: 100%; box-sizing: border-box; min-height: 280px; resize: vertical;
+        background: #0d1319; color: #cbd6e2; border: 1px solid #ffffff26; border-radius: 8px;
+        padding: 10px; font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
       .tlc-err { color: #ff9a9a; padding: 12px 0; white-space: pre-wrap; }
       .tlc-progress { color: #9fb0c3; padding: 10px 0; white-space: pre-wrap; }
     `;
@@ -627,21 +731,31 @@
     return false;
   }
 
-  // apiFetch with simple exponential backoff (handles transient errors / 429-ish).
+  // 401/403 = session expired or access denied: retrying cannot help (trap #9).
+  function isAuthError(err) {
+    const st = errStatus(err);
+    if (st === 401 || st === 403) return true;
+    const msg = err && err.message ? String(err.message) : '';
+    return /\b(401|403)\b|unauthori[sz]ed|forbidden/i.test(msg);
+  }
+
+  // apiFetch with simple exponential backoff (handles transient errors / 429).
+  // Auth errors (401/403) are rethrown at once, without retrying.
   async function apiGet(resource, tries = 4) {
     let delay = 900;
     for (let a = 0; a < tries; a++) {
       try {
         return await window.tumblr.apiFetch(resource);
       } catch (err) {
-        if (a === tries - 1) throw err;
+        if (isAuthError(err) || a === tries - 1) throw err;
         await sleep(delay);
         delay *= 2;
       }
     }
   }
 
-  // Likes full scan (unchanged behaviour).
+  // Likes full scan. Pages go through apiGet (retry + backoff): a single 429
+  // must not abort a scan of thousands of likes (trap #9).
   async function scanLikes(onProgress) {
     const records = [];
     const counts = Object.create(null);
@@ -651,7 +765,7 @@
     let resource = `/v2/user/likes?limit=${PAGE_LIMIT}`;
 
     while (resource) {
-      const { response } = await window.tumblr.apiFetch(resource);
+      const { response } = await apiGet(resource);
       const posts = (response && response.likedPosts) || [];
       for (const p of posts) {
         const rec = toRecord(p);
@@ -778,7 +892,7 @@
     try { localStorage.removeItem(LEGACY_CACHE_KEY); } catch { /* ignore */ }
   }
 
-  // ---- calendar rendering (unchanged) ------------------------------------
+  // ---- calendar rendering (likes + followed blogs) ------------------------------------
   function levelFor(count, max) {
     if (!count) return 0;
     if (max <= 1) return 4;
@@ -789,7 +903,11 @@
     return 1;
   }
 
-  function buildYear(year, counts, maxDaily, todayKey) {
+  // opts.onDay(key) runs on a day click (always in-panel, trap #3);
+  // opts.unit labels the tooltip count ("likes" / "posts").
+  function buildYear(year, counts, maxDaily, todayKey, opts) {
+    const onDay = (opts && opts.onDay) || doDaySearch;
+    const unit = (opts && opts.unit) || 'likes';
     const wrap = document.createElement('div');
     const label = document.createElement('div');
     label.className = 'tlc-year';
@@ -835,10 +953,10 @@
       cell.className = 'tlc-cell l' + levelFor(c, maxDaily);
       cell.style.gridRow = (weekday + 1);
       cell.style.gridColumn = (col + 1 - firstCol);
-      cell.title = `${key} — ${c} likes`;
+      cell.title = `${key} — ${c} ${unit}`;
       if (key <= todayKey) {
         cell.style.cursor = 'pointer';
-        cell.addEventListener('click', () => { doDaySearch(key); });
+        cell.addEventListener('click', () => { onDay(key); });
       } else {
         cell.style.visibility = 'hidden';
       }
@@ -861,12 +979,14 @@
     return wrap;
   }
 
-  function renderCalendar(container, data) {
+  // Shared by both heatmaps. data = {total, counts, minTs, maxTs};
+  // opts = {onDay, unit, emptyText} (defaults: the likes calendar).
+  function renderCalendar(container, data, opts) {
     container.innerHTML = '';
     if (!data || !data.total || !data.counts) {
       const e = document.createElement('div');
       e.className = 'tlc-empty';
-      e.textContent = 'No likes found (or not loaded yet). Press “Refresh”.';
+      e.textContent = (opts && opts.emptyText) || 'No likes found (or not loaded yet). Press “Refresh”.';
       container.appendChild(e);
       return;
     }
@@ -876,7 +996,7 @@
     const minYear = new Date(data.minTs * 1000).getFullYear();
     const maxYear = new Date(data.maxTs * 1000).getFullYear();
     for (let y = maxYear; y >= minYear; y--) {
-      container.appendChild(buildYear(y, data.counts, maxDaily, todayKey));
+      container.appendChild(buildYear(y, data.counts, maxDaily, todayKey, opts));
     }
     const legend = document.createElement('div');
     legend.className = 'tlc-legend';
@@ -897,7 +1017,13 @@
     catch { return ''; }
   }
 
-  function renderResult(rec) {
+  // One result row. opts (all optional) adapt it to the followed-blogs tab:
+  // onBlog(name) — blog name click (null → plain text), blogTitle(name),
+  // onTag(tag) — tag click. Defaults: the likes searches.
+  function renderResult(rec, opts) {
+    const o = opts || {};
+    const onBlog = ('onBlog' in o) ? o.onBlog : doBlogSearch;
+    const onTag = o.onTag || doTagSearch;
     const row = document.createElement('div');
     row.className = 'tlc-result';
     const thumbUrl = rec.images && rec.images.length ? safeUrl(rec.images[0]) : '';
@@ -925,10 +1051,14 @@
     const top = document.createElement('div');
     top.className = 'tlc-rtop';
     const blog = document.createElement('span');
-    blog.className = 'tlc-rblog tlc-rblog-link';
     blog.textContent = rec.blog;
-    blog.title = 'See your likes from ' + rec.blog;
-    blog.addEventListener('click', () => doBlogSearch(rec.blog));
+    if (onBlog) {
+      blog.className = 'tlc-rblog tlc-rblog-link';
+      blog.title = o.blogTitle ? o.blogTitle(rec.blog) : 'See your likes from ' + rec.blog;
+      blog.addEventListener('click', () => onBlog(rec.blog));
+    } else {
+      blog.className = 'tlc-rblog';
+    }
     const date = document.createElement('span');
     date.className = 'tlc-rdate';
     date.textContent = fmtDate(rec.ts);
@@ -937,7 +1067,8 @@
     if (postHref) {
       const open = document.createElement('a');
       open.className = 'tlc-btn tlc-ropen';
-      open.textContent = 'Open';
+      open.textContent = 'Open on Tumblr ↗';
+      open.title = 'Open this post on Tumblr (new tab)';
       open.href = postHref;
       open.target = '_blank';
       open.rel = 'noopener';
@@ -957,7 +1088,7 @@
       const el = document.createElement('span');
       el.className = 'tlc-rtag';
       el.textContent = '#' + t;
-      el.addEventListener('click', () => doTagSearch(t));   // normalized inside
+      el.addEventListener('click', () => onTag(t));   // normalized inside
       tagsWrap.appendChild(el);
     });
     meta.appendChild(tagsWrap);
@@ -1006,6 +1137,7 @@
       matches = await postsByTag(q);
     } catch (err) {
       if (seq !== likesSearchSeq) return;
+      logError('tag search', err);
       header.className = 'tlc-err';
       header.textContent = 'Search error: ' + (err && err.message ? err.message : String(err));
       return;
@@ -1088,6 +1220,7 @@
       matches = await postsByBlog(name);
     } catch (err) {
       if (seq !== likesSearchSeq) return;
+      logError('blog search', err);
       header.className = 'tlc-err';
       header.textContent = 'Search error: ' + (err && err.message ? err.message : String(err));
       return;
@@ -1114,11 +1247,30 @@
     }
   }
 
+  // 'YYYY-MM-DD' → "Sat, Oct 19, 2024" (local date; the key itself on error).
+  function prettyDay(key) {
+    const dm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(key);
+    if (!dm) return key;
+    try {
+      return new Date(+dm[1], +dm[2] - 1, +dm[3]).toLocaleDateString('en-US',
+        { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' });
+    } catch { return key; }
+  }
+
+  // Short note under a day list: each post has its own Tumblr link.
+  function dayOpenHint() {
+    const hint = document.createElement('div');
+    hint.className = 'tlc-dayhint';
+    hint.textContent = 'Use “Open on Tumblr ↗” on a post to see it on Tumblr (new tab).';
+    return hint;
+  }
+
   // Show the likes of one LOCAL day inside the panel. Reliable to the day,
   // unlike linking to Tumblr's /likes page: neither ?before= nor ?after= can be
   // pinned to an exact date (Tumblr paginates newest-first and its app re-pages
   // after load, landing on a later day). So there is deliberately NO
-  // "open this day on Tumblr" link — each result links to its own post instead.
+  // "open this day on Tumblr" link — each result has its own
+  // "Open on Tumblr ↗" link to the post instead (trap #3).
   async function doDaySearch(key) {
     const seq = ++likesSearchSeq;
     showingSearch = true;
@@ -1147,25 +1299,20 @@
       matches = await postsByDay(key);
     } catch (err) {
       if (seq !== likesSearchSeq) return;
+      logError('day list (likes)', err);
       header.className = 'tlc-err';
-      header.textContent = 'Error: ' + (err && err.message ? err.message : String(err));
+      header.textContent = 'Error: ' + errText(err);
       return;
     }
     if (seq !== likesSearchSeq) return;   // a newer search took over
 
-    let pretty = key;
-    const dm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(key);
-    if (dm) {
-      try {
-        pretty = new Date(+dm[1], +dm[2] - 1, +dm[3]).toLocaleDateString('en-US',
-          { weekday: 'short', year: 'numeric', month: 'short', day: 'numeric' });
-      } catch { /* keep key */ }
-    }
+    const pretty = prettyDay(key);
     header.textContent = matches.length
       ? `${matches.length} like${matches.length === 1 ? '' : 's'} on ${pretty}`
       : `No likes on ${pretty}.`;
 
     if (!matches.length) return;
+    resultsBox.appendChild(dayOpenHint());
 
     const list = document.createElement('div');
     list.className = 'tlc-results';
@@ -1420,27 +1567,35 @@
     updateRailActive();
   }
 
-  // Each call takes a generation number; after the await, a call that is no
-  // longer the latest returns without touching galleryItems, the note or the DOM
-  // (a slow "all likes" load must not overwrite a newer, faster blog: filter).
+  // Each call takes a generation number (galleryLoadGen); after the await, a
+  // call that is no longer the latest returns without touching galleryItems,
+  // the note or the DOM (a slow "all likes" load must not overwrite a newer,
+  // faster blog: filter). While loading, the grid is emptied and the note says
+  // "Loading…", so stale images never sit under a new filter.
   async function renderLikesGallery() {
-    const gen = ++galleryGen;
+    const gen = ++galleryLoadGen;
     const filter = galleryFilter;       // the filter THIS call renders
     clearGalleryPool();
     gallerySpacer.innerHTML = '';
+    galleryItems = [];
+    gallerySpacer.style.height = '0px';
+    galleryRail.innerHTML = '';
+    galleryNote.className = 'tlc-sub';
+    galleryNote.textContent = filter ? `Loading liked images matching “${filter}”…` : 'Loading your liked images…';
     let items;
     try {
       items = await loadGalleryData(filter);
     } catch (err) {
-      if (gen !== galleryGen) return;
+      if (gen !== galleryLoadGen) return;
+      logError('gallery', err);
       galleryNote.className = 'tlc-err';
-      galleryNote.textContent = 'Gallery error: ' + (err && err.message ? err.message : String(err));
+      galleryNote.textContent = 'Gallery error: ' + errText(err);
       galleryItems = [];
       gallerySpacer.style.height = '0px';
       galleryRail.innerHTML = '';
       return;
     }
-    if (gen !== galleryGen) return;     // a newer filter took over
+    if (gen !== galleryLoadGen) return; // a newer filter took over
     galleryNote.className = 'tlc-sub';
     galleryItems = items;
 
@@ -1510,22 +1665,28 @@
     return { grid, shownCount: shown.length };
   }
 
-  async function doFollowedSearch(tag) {
-    const q = normTag(tag);
-    const seq = ++followedSearchSeq;
-    fSearchInput.value = tag;
+  // Hide the browse views (blog list / post calendar) and start a fresh
+  // fResultsBox with a "← Back" link to whichever browse view is active.
+  function openFollowedResults() {
     fBlogListBox.style.display = 'none';
+    fCalBox.style.display = 'none';
     fResultsBox.style.display = 'block';
     fResultsBox.innerHTML = '';
-
     const bar = document.createElement('div');
     bar.className = 'tlc-search';
     const back = document.createElement('span');
     back.className = 'tlc-back';
-    back.textContent = '← Back to blog list';
+    back.textContent = fBrowseMode === 'calendar' ? '← Back to post calendar' : '← Back to blog list';
     back.addEventListener('click', showFollowedList);
     bar.appendChild(back);
     fResultsBox.appendChild(bar);
+  }
+
+  async function doFollowedSearch(tag) {
+    const q = normTag(tag);
+    const seq = ++followedSearchSeq;
+    fSearchInput.value = tag;
+    openFollowedResults();
 
     if (!q) { showFollowedList(); return; }
 
@@ -1538,6 +1699,7 @@
       matches = await followedByTag(q);
     } catch (err) {
       if (seq !== followedSearchSeq) return;
+      logError('followed tag search', err);
       header.className = 'tlc-err';
       header.textContent = 'Search error: ' + (err && err.message ? err.message : String(err));
       return;
@@ -1583,10 +1745,103 @@
     }
   }
 
+  // Back to the active browse view of the Followed blogs tab: the blog list or
+  // the post calendar (fBrowseMode). Name kept from 0.3 (it was list-only).
   function showFollowedList() {
+    followedSearchSeq++;   // drop any followed search / day list still in flight
     fResultsBox.style.display = 'none';
     fResultsBox.innerHTML = '';
-    fBlogListBox.style.display = 'block';
+    const cal = fBrowseMode === 'calendar';
+    fBlogListBox.style.display = cal ? 'none' : 'block';
+    fCalBox.style.display = cal ? 'block' : 'none';
+    fListBtn.classList.toggle('tlc-primary', !cal);
+    fCalBtn.classList.toggle('tlc-primary', cal);
+  }
+
+  async function setFollowedBrowseMode(mode) {
+    fBrowseMode = mode;
+    showFollowedList();
+    if (mode === 'calendar') await renderFollowedCalendar();
+  }
+
+  // Heatmap of the followed-blogs posts (by post date). Rendered on demand
+  // (not at panel open) and re-rendered after a scan; a generation counter
+  // drops a slow render that a newer one replaced.
+  async function renderFollowedCalendar() {
+    const gen = ++followedCalGen;
+    fCalBox.innerHTML = '';
+    const prog = document.createElement('div');
+    prog.className = 'tlc-progress';
+    prog.textContent = 'Building the post calendar…';
+    fCalBox.appendChild(prog);
+    let data;
+    try {
+      data = await followedHeatmapData();
+    } catch (err) {
+      if (gen !== followedCalGen) return;
+      logError('followed calendar', err);
+      prog.className = 'tlc-err';
+      prog.textContent = 'Calendar error: ' + errText(err);
+      return;
+    }
+    if (gen !== followedCalGen) return;
+    renderCalendar(fCalBox, data, {
+      onDay: doFollowedDaySearch,
+      unit: 'posts',
+      emptyText: 'No followed-blog posts indexed yet. Load your following list, download some blogs, then come back here.',
+    });
+    if (data.total) {
+      const note = document.createElement('div');
+      note.className = 'tlc-sub';
+      note.style.margin = '6px 0 0';
+      note.textContent = `${data.total} indexed post${data.total === 1 ? '' : 's'}, by the date they were posted. Click a day to list its posts.`;
+      fCalBox.insertBefore(note, fCalBox.firstChild);
+    }
+  }
+
+  // Posts of the followed blogs published on one LOCAL day, in the panel
+  // (never a Tumblr navigation, trap #3); each row links to its own post.
+  async function doFollowedDaySearch(key) {
+    const seq = ++followedSearchSeq;
+    fSearchInput.value = '';
+    openFollowedResults();
+    const header = document.createElement('div');
+    header.className = 'tlc-sub';
+    fResultsBox.appendChild(header);
+
+    let matches = [];
+    try {
+      matches = await postsByDay(key, STORE_FOLLOWED);
+    } catch (err) {
+      if (seq !== followedSearchSeq) return;
+      logError('day list (followed)', err);
+      header.className = 'tlc-err';
+      header.textContent = 'Error: ' + errText(err);
+      return;
+    }
+    if (seq !== followedSearchSeq) return;   // a newer search / count took over
+
+    const pretty = prettyDay(key);
+    header.textContent = matches.length
+      ? `${matches.length} followed-blog post${matches.length === 1 ? '' : 's'} on ${pretty}`
+      : `No followed-blog posts on ${pretty}.`;
+    if (!matches.length) return;
+    fResultsBox.appendChild(dayOpenHint());
+
+    const list = document.createElement('div');
+    list.className = 'tlc-results';
+    const shown = matches.slice(0, SEARCH_RESULT_LIMIT);
+    // Blog names are plain text here (the likes blog search would be the wrong
+    // data set); tags search the followed-blogs index.
+    for (const rec of shown) list.appendChild(renderResult(rec, { onBlog: null, onTag: doFollowedSearch }));
+    fResultsBox.appendChild(list);
+    if (matches.length > shown.length) {
+      const more = document.createElement('div');
+      more.className = 'tlc-sub';
+      more.style.marginTop = '12px';
+      more.textContent = `Showing the first ${shown.length} of ${matches.length}.`;
+      fResultsBox.appendChild(more);
+    }
   }
 
   async function refreshFollowStatus() {
@@ -1685,8 +1940,9 @@
       followLoaded = true;
       fProgress.textContent = `${followBlogs.length} followed blogs.`;
     } catch (err) {
+      logError('load following', err);
       fProgress.className = 'tlc-err';
-      fProgress.textContent = 'Could not load your following list: ' + (err && err.message ? err.message : String(err));
+      fProgress.textContent = 'Could not load your following list: ' + errText(err);
       return;
     }
     await renderBlogList();
@@ -1716,7 +1972,8 @@
           fProgress.textContent = `Blog ${i}/${total}: ${name} — ${p.fetched}${tot} scanned, ${p.stored} images kept`;
         });
       } catch (err) {
-        fProgress.textContent = `Error on ${name}: ${err && err.message ? err.message : String(err)} — moving on…`;
+        logError('followed scan', err);
+        fProgress.textContent = `Error on ${name}: ${errText(err)} — moving on…`;
         await sleep(1200);
       }
       await renderBlogList();
@@ -1729,6 +1986,7 @@
       : 'Scan complete.';
     setScanButtonsState();
     await refreshFollowStatus();
+    if (fBrowseMode === 'calendar' && fCalBox.style.display !== 'none') await renderFollowedCalendar();
   }
 
   // Count total posts per followed blog (one light call each, reads totalPosts)
@@ -1744,6 +2002,7 @@
     setScanButtonsState();
     followedSearchSeq++;   // drop any followed search still in flight
     fBlogListBox.style.display = 'none';
+    fCalBox.style.display = 'none';
     fResultsBox.style.display = 'block';
     fResultsBox.innerHTML = '';
     fProgress.className = 'tlc-progress';
@@ -1759,7 +2018,8 @@
         const { response } = await apiGet(`/v2/blog/${encodeURIComponent(b.name)}/posts?limit=1`);
         const n = response ? (response.totalPosts ?? response.total_posts) : null;
         rows.push({ blog: b.name, posts: (n == null ? null : n) });
-      } catch {
+      } catch (err) {
+        logError('count posts', err);
         rows.push({ blog: b.name, posts: null });
       }
       await sleep(150);
@@ -1780,7 +2040,7 @@
     bar.className = 'tlc-search';
     const back = document.createElement('span');
     back.className = 'tlc-back';
-    back.textContent = '← Back to blog list';
+    back.textContent = fBrowseMode === 'calendar' ? '← Back to post calendar' : '← Back to blog list';
     back.addEventListener('click', showFollowedList);
     bar.appendChild(back);
     fResultsBox.appendChild(bar);
@@ -1864,7 +2124,7 @@
   let browseMode = 'calendar';          // 'calendar' | 'gallery'
   // virtualized gallery elements + state
   let galleryFilterInput, galleryNote, galleryScroller, gallerySpacer, galleryRail, galleryRO;
-  let galleryGen = 0;                   // bumped by every renderLikesGallery() call
+  let galleryLoadGen = 0;               // bumped by every renderLikesGallery() call
   let galleryItems = [];                 // [{img, blog, ts, url}] newest-first
   let galleryFilter = '';                // '', a tag, or 'blog:name'
   let galleryCols = 0, galleryColW = 0, galleryRowH = 0;
@@ -1872,8 +2132,13 @@
   const galleryPool = new Map();         // index -> rendered cell element
   // followed view elements
   let followedRoot, fSub, fProgress, fSearchInput, fResultsBox, fBlogListBox,
-      fLoadBtn, fCountBtn, fScanAllBtn, fScanSelBtn, fStopBtn;
-  let tabCalBtn, tabFollowBtn;
+      fLoadBtn, fCountBtn, fScanAllBtn, fScanSelBtn, fStopBtn,
+      fCalBox, fListBtn, fCalBtn;
+  let fBrowseMode = 'list';             // 'list' (blog list) | 'calendar' (post heatmap)
+  let followedCalGen = 0;               // bumped by every renderFollowedCalendar() call
+  // help view elements
+  let helpRoot, reportBox, reportStatus;
+  let tabCalBtn, tabFollowBtn, tabHelpBtn;
 
   let showingSearch = false;
   // Bumped by every likes search (tag, blog:, day). They all render into the
@@ -1891,15 +2156,18 @@
   let scanRunning = false;
   let scanStopRequested = false;
 
+  // mode: 'calendar' (likes) | 'followed' | 'help'
   function showView(mode) {
     viewMode = mode;
-    const cal = mode === 'calendar';
+    const cal = mode === 'calendar', fol = mode === 'followed', help = mode === 'help';
     calRoot.style.display = cal ? 'block' : 'none';
-    followedRoot.style.display = cal ? 'none' : 'block';
+    followedRoot.style.display = fol ? 'block' : 'none';
+    helpRoot.style.display = help ? 'block' : 'none';
     tabCalBtn.classList.toggle('tlc-active', cal);
-    tabFollowBtn.classList.toggle('tlc-active', !cal);
-    panelTitle.textContent = cal ? 'Your likes calendar' : 'Followed blogs';
-    if (!cal && !followLoaded && !scanRunning) {
+    tabFollowBtn.classList.toggle('tlc-active', fol);
+    tabHelpBtn.classList.toggle('tlc-active', help);
+    panelTitle.textContent = cal ? 'Your likes calendar' : fol ? 'Followed blogs' : 'Help & bug reports';
+    if (fol && !followLoaded && !scanRunning) {
       // auto-load the (cheap) following list the first time
       loadFollowing();
     }
@@ -2056,13 +2324,267 @@
     searchBtn.addEventListener('click', () => doFollowedSearch(fSearchInput.value));
     search.append(fSearchInput, searchBtn);
 
+    // Browse toggle: the blog list (download status) or the post calendar.
+    // Labels avoid the word "Heatmap", which names the likes-tab button.
+    const browse = document.createElement('div');
+    browse.className = 'tlc-controls';
+    fListBtn = document.createElement('button');
+    fListBtn.className = 'tlc-btn tlc-primary';
+    fListBtn.textContent = '📋 Blog list';
+    fListBtn.addEventListener('click', () => setFollowedBrowseMode('list'));
+    fCalBtn = document.createElement('button');
+    fCalBtn.className = 'tlc-btn';
+    fCalBtn.textContent = '📆 Post calendar';
+    fCalBtn.title = 'Heatmap of the downloaded posts, by the date they were posted';
+    fCalBtn.addEventListener('click', () => setFollowedBrowseMode('calendar'));
+    browse.append(fListBtn, fCalBtn);
+
     fResultsBox = document.createElement('div');
     fResultsBox.style.display = 'none';
     fBlogListBox = document.createElement('div');
     fBlogListBox.className = 'tlc-bloglist';
+    fCalBox = document.createElement('div');
+    fCalBox.style.display = 'none';
 
-    followedRoot.append(fSub, controls, fProgress, search, fResultsBox, fBlogListBox);
+    followedRoot.append(fSub, controls, fProgress, browse, search, fResultsBox, fBlogListBox, fCalBox);
     return followedRoot;
+  }
+
+  // ---- help tab: bug reports + local diagnostic report --------------------
+  const ISSUES_URL = 'https://github.com/Amicolinux/tumblr-likes-calendar/issues';
+  const SUPPORT_EMAIL = 'amicolinux@gmx.us';
+
+  function fmtStamp(ms) {
+    if (!ms || !isFinite(ms)) return '—';
+    try { return new Date(ms).toISOString(); } catch { return '—'; }
+  }
+
+  // Plain-text report, built only from local state. Deliberately aggregate:
+  // no tags, blog names, post URLs or content, so it can be attached to a
+  // public GitHub issue. Nothing is sent anywhere by the extension.
+  async function buildDiagnosticReport() {
+    const L = [];
+    const now = new Date();
+    let tz = '';
+    try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ''; } catch { /* ignore */ }
+    const off = -now.getTimezoneOffset();
+    const offStr = 'UTC' + (off >= 0 ? '+' : '-') + pad(Math.floor(Math.abs(off) / 60)) + ':' + pad(Math.abs(off) % 60);
+
+    L.push('Tumblr Likes Calendar — diagnostic report');
+    L.push('=========================================');
+    L.push(`Generated:         ${now.toISOString()}`);
+    L.push(`Extension version: ${TLC_VERSION}`);
+    L.push(`Browser:           ${navigator.userAgent}`);
+    L.push(`Language:          ${navigator.language || '—'}`);
+    L.push(`Time zone:         ${tz || '—'} (${offStr})`);
+    L.push(`Page path:         ${location.pathname}`);
+    L.push(`Tumblr API helper: ${window.tumblr && typeof window.tumblr.apiFetch === 'function' ? 'available' : 'NOT available (logged out, or Tumblr changed it)'}`);
+    L.push('');
+
+    L.push('[IndexedDB]');
+    try {
+      const c = await storeCounts();
+      L.push(`Database:          ${DB_NAME}, version ${c.version} (expected ${DB_VERSION})`);
+      const names = Object.keys(c.stores);
+      if (!names.length) L.push('Stores:            none');
+      for (const n of names) L.push(`  ${(n + ':').padEnd(16)} ${c.stores[n]} record${c.stores[n] === 1 ? '' : 's'}`);
+    } catch (err) {
+      L.push('Could not read the database: ' + scrubMessage(errText(err)));
+    }
+    try {
+      if (navigator.storage && navigator.storage.estimate) {
+        const est = await navigator.storage.estimate();
+        const mb = (b) => (b / 1048576).toFixed(1) + ' MB';
+        L.push(`Storage:           ${est.usage != null ? mb(est.usage) : '—'} used of ${est.quota != null ? mb(est.quota) : '—'}`);
+      }
+      if (navigator.storage && navigator.storage.persisted) {
+        L.push(`Persistent:        ${(await navigator.storage.persisted()) ? 'yes' : 'no'}`);
+      }
+    } catch { /* ignore */ }
+    L.push('');
+
+    L.push('[Likes]');
+    try {
+      const m = await getMeta();
+      if (m) {
+        L.push(`Likes stored:      ${m.total}`);
+        L.push(`With images:       ${m.withImages != null ? m.withImages : '—'}`);
+        L.push(`Distinct tags:     ${m.distinctTags != null ? m.distinctTags : '—'}`);
+        L.push(`Days with likes:   ${m.counts ? Object.keys(m.counts).length : '—'}`);
+        L.push(`Oldest like:       ${m.minTs ? fmtStamp(m.minTs * 1000) : '—'}`);
+        L.push(`Newest like:       ${m.maxTs ? fmtStamp(m.maxTs * 1000) : '—'}`);
+        L.push(`Last refresh:      ${fmtStamp(m.cachedAt)}`);
+      } else {
+        L.push('No likes summary yet (never refreshed).');
+      }
+    } catch (err) {
+      L.push('Could not read the likes summary: ' + scrubMessage(errText(err)));
+    }
+    L.push(`Legacy 0.1 cache:  ${loadLegacyCache() ? 'present' : 'none'}`);
+    L.push('');
+
+    L.push('[Followed blogs]');
+    L.push(`Following list:    ${followLoaded ? `loaded this session (${followBlogs.length} blogs)` : 'not loaded this session'}`);
+    L.push(`Scan running:      ${scanRunning ? 'yes' : 'no'}`);
+    try {
+      const states = await getAllScanState();
+      const done = states.filter((st) => st.done).length;
+      const started = states.filter((st) => !st.done && st.fetched > 0).length;
+      const fetched = states.reduce((n, st) => n + (st.fetched || 0), 0);
+      const stored = states.reduce((n, st) => n + (st.stored || 0), 0);
+      const last = states.reduce((t, st) => Math.max(t, st.updatedAt || 0), 0);
+      L.push(`Blogs with state:  ${states.length} (${done} complete, ${started} partial, resumable)`);
+      L.push(`Posts scanned:     ${fetched}`);
+      L.push(`Images kept:       ${stored}`);
+      L.push(`Last scan update:  ${fmtStamp(last)}`);
+    } catch (err) {
+      L.push('Could not read the scan state: ' + scrubMessage(errText(err)));
+    }
+    L.push('');
+
+    L.push('[Current view]');
+    L.push(`Tab: ${viewMode} · likes view: ${browseMode} · followed view: ${fBrowseMode}`
+      + ` · gallery filter: ${galleryFilter ? 'set' : 'none'}`);
+    L.push('');
+
+    L.push(`[Errors this session] (${errorLog.length}${errorLog.length >= ERROR_LOG_MAX ? ', oldest dropped' : ''})`);
+    if (!errorLog.length) L.push('none');
+    for (const e of errorLog) {
+      L.push(`${e.at}  ${e.where}${e.status ? ' [HTTP ' + e.status + ']' : ''}: ${e.msg}`);
+    }
+    L.push('');
+    L.push('This report contains no tags, blog names, post addresses or post content.');
+    L.push('Web addresses in error messages are replaced by <url>. Please read it before sharing.');
+    return L.join('\n') + '\n';
+  }
+
+  function reportFileName() {
+    const d = new Date();
+    return `tumblr-likes-calendar-report-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`
+      + `-${pad(d.getHours())}${pad(d.getMinutes())}.txt`;
+  }
+
+  // Save text as a local file: a Blob URL on a temporary <a download>
+  // (outside the panel, removed at once). No network involved.
+  function downloadText(name, text) {
+    const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+
+  async function showReport(download) {
+    reportStatus.className = 'tlc-sub';
+    reportStatus.textContent = 'Building the report…';
+    let text;
+    try {
+      text = await buildDiagnosticReport();
+    } catch (err) {
+      logError('diagnostic report', err);
+      reportStatus.className = 'tlc-err';
+      reportStatus.textContent = 'Could not build the report: ' + errText(err);
+      return;
+    }
+    reportBox.value = text;
+    reportBox.style.display = 'block';
+    if (download) {
+      try {
+        const name = reportFileName();
+        downloadText(name, text);
+        reportStatus.textContent = `Saved as ${name} in your downloads. You can also copy it from the box below.`;
+      } catch (err) {
+        logError('report download', err);
+        reportStatus.textContent = 'Download failed — copy the report from the box below instead.';
+      }
+    } else {
+      reportStatus.textContent = 'Report ready — review it below, then download or copy it.';
+    }
+  }
+
+  async function copyReport() {
+    if (!reportBox.value) await showReport(false);
+    try {
+      await navigator.clipboard.writeText(reportBox.value);
+      reportStatus.textContent = 'Report copied to the clipboard.';
+    } catch {
+      reportBox.focus();
+      reportBox.select();
+      reportStatus.textContent = 'Press Ctrl+C (⌘C on Mac) to copy the selected report.';
+    }
+  }
+
+  function buildHelpView() {
+    helpRoot = document.createElement('div');
+    helpRoot.id = 'tlc-help';   // its two fixed links (issues, mailto:) are not Tumblr data
+    helpRoot.style.display = 'none';
+
+    const h = document.createElement('h3');
+    h.className = 'tlc-h3';
+    h.textContent = 'Found a bug?';
+
+    const p1 = document.createElement('p');
+    p1.className = 'tlc-help-p';
+    p1.append('Please report it as a GitHub issue: ');
+    const issues = document.createElement('a');
+    issues.href = ISSUES_URL;
+    issues.target = '_blank';
+    issues.rel = 'noopener';
+    issues.textContent = 'github.com/Amicolinux/tumblr-likes-calendar/issues ↗';
+    p1.append(issues, '.');
+
+    const p2 = document.createElement('p');
+    p2.className = 'tlc-help-p';
+    p2.append('No GitHub account? Send an email to ');
+    const mail = document.createElement('a');
+    mail.href = `mailto:${SUPPORT_EMAIL}?subject=` + encodeURIComponent(`Tumblr Likes Calendar ${TLC_VERSION} — bug report`);
+    mail.textContent = SUPPORT_EMAIL;
+    p2.append(mail, '.');
+
+    const p3 = document.createElement('p');
+    p3.className = 'tlc-help-p';
+    p3.textContent = 'Either way, describe what you did and what went wrong, and attach the diagnostic '
+      + 'report below: it tells us your browser and extension version, how many records are stored, '
+      + 'how far the scans got and which errors happened in this session.';
+
+    const h2 = document.createElement('h3');
+    h2.className = 'tlc-h3';
+    h2.textContent = 'Diagnostic report';
+    const p4 = document.createElement('p');
+    p4.className = 'tlc-help-p tlc-help-muted';
+    p4.textContent = 'Built on your computer from local data only and never sent anywhere. It contains no tags, '
+      + 'blog names, post addresses or post content. You can read it before attaching it.';
+
+    const controls = document.createElement('div');
+    controls.className = 'tlc-controls';
+    const dlBtn = document.createElement('button');
+    dlBtn.className = 'tlc-btn tlc-primary';
+    dlBtn.textContent = '⬇ Download report (.txt)';
+    dlBtn.addEventListener('click', () => showReport(true));
+    const viewBtn = document.createElement('button');
+    viewBtn.className = 'tlc-btn';
+    viewBtn.textContent = 'Show report';
+    viewBtn.addEventListener('click', () => showReport(false));
+    const copyBtn = document.createElement('button');
+    copyBtn.className = 'tlc-btn';
+    copyBtn.textContent = 'Copy report';
+    copyBtn.addEventListener('click', copyReport);
+    controls.append(dlBtn, viewBtn, copyBtn);
+
+    reportStatus = document.createElement('div');
+    reportStatus.className = 'tlc-sub';
+    reportBox = document.createElement('textarea');
+    reportBox.className = 'tlc-report';
+    reportBox.readOnly = true;
+    reportBox.spellcheck = false;
+    reportBox.style.display = 'none';
+
+    helpRoot.append(h, p1, p2, p3, h2, p4, controls, reportStatus, reportBox);
+    return helpRoot;
   }
 
   function buildPanel() {
@@ -2097,12 +2619,18 @@
     tabFollowBtn.className = 'tlc-tab';
     tabFollowBtn.textContent = '👥 Followed blogs';
     tabFollowBtn.addEventListener('click', () => showView('followed'));
-    tabs.append(tabCalBtn, tabFollowBtn);
+    tabHelpBtn = document.createElement('button');
+    tabHelpBtn.className = 'tlc-tab';
+    tabHelpBtn.textContent = '❓ Help';
+    tabHelpBtn.title = 'Report a bug, diagnostic report';
+    tabHelpBtn.addEventListener('click', () => showView('help'));
+    tabs.append(tabCalBtn, tabFollowBtn, tabHelpBtn);
 
     const calView = buildCalendarView();
     const followView = buildFollowedView();
+    const helpView = buildHelpView();
 
-    panel.append(head, tabs, calView, followView);
+    panel.append(head, tabs, calView, followView, helpView);
     overlay.appendChild(panel);
     document.body.appendChild(overlay);
   }
@@ -2115,7 +2643,7 @@
     showBrowse();
 
     let meta = null;
-    try { meta = await getMeta(); } catch { /* ignore */ }
+    try { meta = await getMeta(); } catch (err) { logError('open panel', err); }
     currentMeta = meta;
 
     if (meta && meta.total) {
@@ -2160,6 +2688,7 @@
 
     const ok = await waitForApi();
     if (!ok) {
+      logError('likes refresh', new Error('window.tumblr.apiFetch not available'));
       prog.className = 'tlc-err';
       prog.textContent = 'window.tumblr.apiFetch is not available. Make sure you are logged in to Tumblr and reload the page.';
       refreshBtn.disabled = false;
@@ -2174,8 +2703,11 @@
       renderTopTags(meta);
       renderCalendar(calBox, meta);
     } catch (err) {
+      logError('likes refresh', err);
       prog.className = 'tlc-err';
-      prog.textContent = 'Error while fetching likes:\n' + (err && err.message ? err.message : String(err));
+      prog.textContent = 'Error while fetching likes:\n' + errText(err)
+        + (isAuthError(err) ? '\nYour Tumblr session seems to have expired: reload the page, log in again and retry.' : '')
+        + '\nIf it keeps happening, the “Help” tab explains how to report it.';
     } finally {
       refreshBtn.disabled = false;
     }

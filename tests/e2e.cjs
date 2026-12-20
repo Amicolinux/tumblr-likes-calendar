@@ -11,11 +11,19 @@
 //      gallery virtualization (bounded DOM + recycling), tag & blog:name filter;
 //   B) heatmap cells never collide across DST — Europe/Rome, America/New_York,
 //      Asia/Tokyo (the Date.UTC day-count fix).
+//   C–G) see each group's header below.
+//   H) followed-blogs post calendar: DST-safe cells, local-day lists with
+//      "Open on Tumblr ↗" per post, no Tumblr navigation, no cursors;
+//   I) Help tab: bug-report links, downloadable diagnostic report (version,
+//      counts, scan state) with no tags / blog names / URLs in it;
+//   J) apiGet: 401 not retried, 429 retried in the likes scan; error log in the
+//      report; gallery "Loading…" state.
 const { chromium } = require('playwright');
 const fs = require('fs');
 const path = require('path');
 
 const JS = fs.readFileSync(path.resolve(__dirname, '..', 'likes-calendar.js'), 'utf8');
+const MANIFEST = JSON.parse(fs.readFileSync(path.resolve(__dirname, '..', 'manifest.json'), 'utf8'));
 const PAGE = 50;
 // "Today" for the test: real date, or TLC_TODAY (YYYY-MM-DD, taken at 12:00 UTC)
 // to check that the relative dates keep working e.g. at the start of a year.
@@ -115,6 +123,10 @@ async function functional(browser) {
   ok(day.dates.length === 3, `A: 3 results for ${T1_LABEL} (got ${day.dates.length})`);
   ok(day.dates.every((d) => d === T1_LABEL), `A: every result is ${T1_LABEL} (got ${JSON.stringify(day.dates)})`);
   ok(navigated === null, `A: no Tumblr navigation on day click (${navigated})`);
+  const opens = await page.evaluate(() => [...document.querySelectorAll('#tlc-panel .tlc-results a.tlc-ropen')]
+    .map((a) => ({ t: a.textContent, href: a.getAttribute('href'), target: a.target, rel: a.rel })));
+  ok(opens.length === 3 && opens.every((o) => o.t === 'Open on Tumblr ↗' && /^https:\/\/blog19[abc]\.tumblr\.com\/post\/901[789]$/.test(o.href)
+    && o.target === '_blank' && o.rel === 'noopener'), `A: each day result has "Open on Tumblr ↗" to its post (got ${JSON.stringify(opens)})`);
   // Trap #3: the day view must not offer any "go to date" path towards Tumblr's
   // /likes page — neither ?before= nor ?after= (Tumblr paginates newest-first
   // and its app re-pages after load, so it lands on a later day).
@@ -143,13 +155,14 @@ async function functional(browser) {
   // --- filters ---
   await page.fill('.tlc-gallery-bar input', 'anime');
   await page.click('.tlc-gallery-bar button:has-text("Filter")');
-  await page.waitForFunction(() => /matching .anime/.test(document.getElementById('tlc-gallery-note').textContent), { timeout: 5000 });
+  // ^\d+ : wait for the result note, not the "Loading … matching …" one.
+  await page.waitForFunction(() => /^\d+ liked images? matching .anime/.test(document.getElementById('tlc-gallery-note').textContent), { timeout: 5000 });
   const tagNote = await page.evaluate(() => document.getElementById('tlc-gallery-note').textContent);
   ok(/250 liked images matching/.test(tagNote), `A: tag filter count (got "${tagNote}")`);
 
   await page.fill('.tlc-gallery-bar input', 'blog:blog19a');
   await page.click('.tlc-gallery-bar button:has-text("Filter")');
-  await page.waitForFunction(() => /matching .blog:blog19a/.test(document.getElementById('tlc-gallery-note').textContent), { timeout: 5000 });
+  await page.waitForFunction(() => /^\d+ liked images? matching .blog:blog19a/.test(document.getElementById('tlc-gallery-note').textContent), { timeout: 5000 });
   const blogNote = await page.evaluate(() => document.getElementById('tlc-gallery-note').textContent);
   ok(/1 liked image matching/.test(blogNote), `A: blog filter count (got "${blogNote}")`);
 
@@ -321,11 +334,13 @@ async function urlSafety(browser) {
   page.on('pageerror', (e) => errs.push(String(e)));
   await scan(page, posts, PAGE, following);
 
-  // Every href/src inside the panel that is currently rendered.
+  // Every href/src inside the panel that is currently rendered, except the Help
+  // tab's two fixed links (checked exactly below: they are not Tumblr data).
   const unsafe = () => page.evaluate((src) => {
     const re = new RegExp(src, 'i');
     const bad = [];
     for (const el of document.querySelectorAll('#tlc-panel [href], #tlc-panel [src]')) {
+      if (el.closest('#tlc-help')) continue;
       for (const at of ['href', 'src']) {
         const v = el.getAttribute(at);
         if (v != null && !re.test(v)) bad.push(at + '=' + v);
@@ -426,6 +441,26 @@ async function urlSafety(browser) {
   ok(cBad && cBad.href === null, `D: count table shows invalid blog name as text only (got ${JSON.stringify(cBad)})`);
   const cBadAll = await unsafe();
   ok(cBadAll.length === 0, `D: still no unsafe href/src after scan + count (got ${JSON.stringify(cBadAll)})`);
+  const helpLinks = await page.evaluate(() => [...document.querySelectorAll('#tlc-help [href]')].map((a) => a.getAttribute('href')));
+  ok(helpLinks.length === 2 && helpLinks[0] === 'https://github.com/Amicolinux/tumblr-likes-calendar/issues'
+    && /^mailto:amicolinux@gmx\.us\?subject=/.test(helpLinks[1]), `D: Help tab holds only its 2 fixed links (got ${JSON.stringify(helpLinks)})`);
+
+  // 6) isHttpUrl at parse time: unsafe URLs never reach IndexedDB.
+  const stored = await page.evaluate(() => new Promise((resolve, reject) => {
+    const rq = indexedDB.open('TumblrLikesCalendar');
+    rq.onerror = () => reject(rq.error);
+    rq.onsuccess = () => {
+      const r = rq.result.transaction('posts').objectStore('posts').getAll();
+      r.onsuccess = () => resolve(r.result.map((x) => ({ key: x.key, images: x.images, postUrl: x.postUrl })));
+      r.onerror = () => reject(r.error);
+    };
+  }));
+  const rec = (k) => stored.find((x) => x.key === k) || {};
+  ok(rec('evil:7001').postUrl === '', `D: javascript: postUrl dropped at parse time (got ${JSON.stringify(rec('evil:7001').postUrl)})`);
+  ok(Array.isArray(rec('evil:7002').images) && rec('evil:7002').images.length === 0 && rec('evil:7003').images.length === 0,
+    `D: javascript:/data: image URLs dropped at parse time (got ${JSON.stringify([rec('evil:7002').images, rec('evil:7003').images])})`);
+  ok(rec('proto:7004').images[0] === '//img.example/7004.jpg' && rec('proto:7004').postUrl === '//proto.tumblr.com/post/7004',
+    `D: protocol-relative URLs kept at parse time (got ${JSON.stringify(rec('proto:7004'))})`);
 
   ok(errs.length === 0, 'D: no page errors (' + JSON.stringify(errs.slice(0, 2)) + ')');
   await ctx.close();
@@ -675,6 +710,261 @@ async function minors(browser) {
   await ctx.close();
 }
 
+// Put records straight into an IndexedDB store (the API stub can't drive a
+// followed-blogs scan at scale).
+function seedStore(page, store, recs) {
+  return page.evaluate(({ store, recs }) => new Promise((resolve, reject) => {
+    const rq = indexedDB.open('TumblrLikesCalendar');
+    rq.onerror = () => reject(rq.error);
+    rq.onsuccess = () => {
+      const tx = rq.result.transaction(store, 'readwrite');
+      for (const r of recs) tx.objectStore(store).put(r);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    };
+  }), { store, recs });
+}
+
+// ---- H) followed-blogs post calendar ----------------------------------------
+async function followedCalendar(browser, tz) {
+  const dayStart = (o) => Math.floor(Date.UTC(NOW.getUTCFullYear(), NOW.getUTCMonth(), NOW.getUTCDate() - o) / 1000);
+  const iso = (ts) => new Date(ts * 1000).toISOString().slice(0, 10);
+  const TD = dayStart(15), TD2 = dayStart(12);
+  const frec = (id, ts, blog) => ({ key: `${blog}:${id}`, id: String(id), blog, ts, tags: ['fcal'], tagsRaw: ['FCal'],
+    images: [`https://img.example/${id}.jpg`], postUrl: `https://${blog}.tumblr.com/post/${id}`, summary: 'post ' + id });
+  const recs = [frec(8101, TD + 11 * 3600, 'fca'), frec(8102, TD + 14 * 3600, 'fcb'), frec(8103, TD + 20 * 3600, 'fcc'),
+    frec(8201, TD2 + 12 * 3600, 'fcd'), frec(8202, TD2 + 13 * 3600, 'fcd'),
+    { ...frec(8300, 0, 'nots'), ts: 0 }];   // no timestamp: must not open a 1970 grid
+  // One post per day over a whole year with both DST changes: two years back,
+  // so it never overlaps TD/TD2 (which can fall in the previous year in January).
+  const year = NOW.getFullYear() - 2;
+  const days = Math.round((Date.UTC(year + 1, 0, 1) - Date.UTC(year, 0, 1)) / 86400000);
+  for (let i = 0; i < days; i++) recs.push(frec(90000 + i, Math.floor(Date.UTC(year, 0, 1, 12) / 1000) + i * 86400, 'dstblog'));
+
+  const ctx = await newCtx(browser, tz);
+  let navigated = null;
+  await ctx.route('**/www.tumblr.com/likes?*', (r) => { navigated = r.request().url(); return r.fulfill({ contentType: 'text/html', body: 'x' }); });
+  const page = await ctx.newPage();
+  const errs = [];
+  page.on('pageerror', (e) => errs.push(String(e)));
+  const base = Math.floor(NOW.getTime() / 1000) - 3600;
+  await scan(page, [post(8001, base, 'liker', ['x'])]);
+  await seedStore(page, 'followed', recs);
+  await installSlowGetAll(page);
+  await page.evaluate(() => {
+    window.__tlcCursorSteps = 0;
+    const orig = IDBCursor.prototype.continue;
+    IDBCursor.prototype.continue = function (...a) { window.__tlcCursorSteps++; return orig.apply(this, a); };
+  });
+
+  await page.click('button:has-text("Followed blogs")');
+  await page.click('button:has-text("Post calendar")');
+  await page.waitForFunction(() => [...document.querySelectorAll('#tlc-panel .tlc-cell')].some((c) => / posts$/.test(c.title || '') && c.offsetParent), null, { timeout: 8000 });
+  const cal = await page.evaluate(() => {
+    const vis = (e) => !!e.offsetParent;
+    const years = [...document.querySelectorAll('#tlc-panel .tlc-year')].filter(vis).map((e) => e.textContent);
+    let n = 0, coll = 0, wrongDow = 0;
+    for (const grid of [...document.querySelectorAll('#tlc-panel .tlc-grid')].filter(vis)) {
+      const slots = {};
+      for (const c of grid.querySelectorAll('.tlc-cell')) {
+        const m = /^(\d{4})-(\d{2})-(\d{2}) — \d+ posts$/.exec(c.title || '');
+        if (!m) continue;
+        n++;
+        const k = c.style.gridRow + '|' + c.style.gridColumn;
+        slots[k] = (slots[k] || 0) + 1;
+        if (+c.style.gridRow - 1 !== new Date(+m[1], +m[2] - 1, +m[3]).getDay()) wrongDow++;
+      }
+      coll += Object.values(slots).filter((v) => v > 1).length;
+    }
+    return { years, n, coll, wrongDow, steps: window.__tlcCursorSteps };
+  });
+  ok(!cal.years.includes('1970') && cal.years.includes(String(year)),
+    `H ${tz}: post calendar years, no 1970 grid for ts 0 (got ${JSON.stringify(cal.years)})`);
+  ok(cal.n >= 365 && cal.coll === 0 && cal.wrongDow === 0,
+    `H ${tz}: ${cal.n} cells, ${cal.coll} collisions, ${cal.wrongDow} on the wrong weekday (DST-safe)`);
+  ok(cal.steps === 0, `H ${tz}: no row-by-row IDBCursor.continue() building the post calendar (got ${cal.steps})`);
+
+  const cellTitle = await page.evaluate((key) => {
+    const c = [...document.querySelectorAll('#tlc-panel .tlc-cell')].find((x) => x.offsetParent && (x.title || '').startsWith(key + ' '));
+    return c ? c.title : null;
+  }, iso(TD));
+  ok(cellTitle === `${iso(TD)} — 3 posts`, `H ${tz}: day cell counts the local day (got ${cellTitle})`);
+
+  const clickDay = (key) => page.evaluate((key) => {
+    const c = [...document.querySelectorAll('#tlc-panel .tlc-cell')].find((x) => x.offsetParent && (x.title || '').startsWith(key + ' '));
+    if (!c) throw new Error('no cell ' + key); c.click();
+  }, key);
+  await clickDay(iso(TD));
+  await page.waitForFunction(() => [...document.querySelectorAll('#tlc-panel .tlc-results .tlc-rdate')].some((e) => e.offsetParent), null, { timeout: 6000 });
+  const day = await page.evaluate((ts) => {
+    const vis = (e) => !!e.offsetParent;
+    const rows = [...document.querySelectorAll('#tlc-panel .tlc-result')].filter(vis);
+    return {
+      want: new Date(ts * 1000).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' }),
+      dates: rows.map((r) => r.querySelector('.tlc-rdate').textContent),
+      blogs: rows.map((r) => r.querySelector('.tlc-rblog').textContent),
+      thumbs: rows.map((r) => { const i = r.querySelector('img.tlc-thumb'); return i ? i.getAttribute('src') : null; }),
+      opens: rows.map((r) => { const a = r.querySelector('a.tlc-ropen'); return a ? [a.textContent, a.getAttribute('href'), a.target, a.rel] : null; }),
+      header: [...document.querySelectorAll('#tlc-panel .tlc-sub')].filter((e) => vis(e) && /on /.test(e.textContent)).map((e) => e.textContent),
+      back: ([...document.querySelectorAll('#tlc-panel .tlc-back')].find(vis) || {}).textContent,
+    };
+  }, TD + 12 * 3600);
+  ok(day.dates.length === 3 && day.dates.every((d) => d === day.want), `H ${tz}: 3 posts listed, all on ${day.want} (got ${JSON.stringify(day.dates)})`);
+  ok(JSON.stringify(day.blogs) === '["fcc","fcb","fca"]', `H ${tz}: newest first (got ${JSON.stringify(day.blogs)})`);
+  ok(day.thumbs.every((t) => /^https:\/\/img\.example\/810[123]\.jpg$/.test(t || '')), `H ${tz}: rows show thumbnails (got ${JSON.stringify(day.thumbs)})`);
+  ok(day.opens.every((o) => o && o[0] === 'Open on Tumblr ↗' && /^https:\/\/fc[abc]\.tumblr\.com\/post\/810[123]$/.test(o[1]) && o[2] === '_blank' && o[3] === 'noopener'),
+    `H ${tz}: each post has "Open on Tumblr ↗" to the post, new tab (got ${JSON.stringify(day.opens)})`);
+  ok(day.header.length === 1 && /^3 followed-blog posts on /.test(day.header[0]), `H ${tz}: day header (got ${JSON.stringify(day.header)})`);
+  ok(navigated === null, `H ${tz}: no Tumblr navigation on day click (${navigated})`);
+  const dateLinks = await page.evaluate(() => [...document.querySelectorAll('#tlc-panel a[href]')]
+    .map((a) => a.getAttribute('href')).filter((h) => /\/likes\?(?:[^#]*&)?(?:before|after)=/i.test(h)));
+  ok(dateLinks.length === 0, `H ${tz}: no /likes?before|after= link (got ${JSON.stringify(dateLinks)})`);
+
+  // Back returns to the post calendar, not the blog list.
+  ok(day.back === '← Back to post calendar', `H ${tz}: back link label (got ${day.back})`);
+  await page.evaluate(() => [...document.querySelectorAll('#tlc-panel .tlc-back')].find((e) => e.offsetParent).click());
+  const back = await page.evaluate(() => ({
+    cells: [...document.querySelectorAll('#tlc-panel .tlc-cell')].filter((c) => c.offsetParent && / posts$/.test(c.title || '')).length,
+    list: [...document.querySelectorAll('#tlc-panel .tlc-bloglist')].some((e) => e.offsetParent),
+  }));
+  ok(back.cells > 0 && !back.list, `H ${tz}: back shows the post calendar again (got ${JSON.stringify(back)})`);
+
+  // Race: a slow day list must not land after a newer one.
+  await page.evaluate(() => { window.__tlcSlowNext = 600; });
+  await clickDay(iso(TD));
+  await page.evaluate(() => [...document.querySelectorAll('#tlc-panel .tlc-back')].find((e) => e.offsetParent).click());
+  await clickDay(iso(TD2));
+  await page.waitForTimeout(1100);
+  const race = await page.evaluate(() => [...document.querySelectorAll('#tlc-panel .tlc-result .tlc-rblog')].filter((e) => e.offsetParent).map((e) => e.textContent));
+  ok(JSON.stringify(race) === '["fcd","fcd"]', `H ${tz}: day TD (slow) → day TD2 — only TD2's posts (got ${JSON.stringify(race)})`);
+
+  ok(errs.length === 0, `H ${tz}: no page errors (` + JSON.stringify(errs.slice(0, 2)) + ')');
+  await ctx.close();
+}
+
+// ---- I) Help tab + diagnostic report ----------------------------------------
+async function helpReport(browser) {
+  const jsVersion = (/const TLC_VERSION = '([^']+)'/.exec(JS) || [])[1];
+  ok(jsVersion === MANIFEST.version, `I: TLC_VERSION in the JS matches manifest.json (${jsVersion} vs ${MANIFEST.version})`);
+  ok(new RegExp('Tumblr Likes Calendar  —  v' + MANIFEST.version.replace(/\./g, '\\.')).test(JS), 'I: header comment carries the manifest version');
+
+  const base = Math.floor(NOW.getTime() / 1000) - 3600;
+  const posts = [post(8401, base, 'secretblog', ['secrettag']), post(8402, base - 60, 'secretblog', ['secrettag']), post(8403, base - 120, 'otherblog', [])];
+  const ctx = await newCtx(browser, 'Europe/Rome');
+  const page = await ctx.newPage();
+  const errs = [];
+  page.on('pageerror', (e) => errs.push(String(e)));
+  await scan(page, posts);
+  await seedStore(page, 'followed', [
+    { key: 'hiddenblog:1', id: '1', blog: 'hiddenblog', ts: base, tags: ['hiddentag'], tagsRaw: ['hiddentag'], images: ['https://img.example/h1.jpg'], postUrl: 'https://hiddenblog.tumblr.com/post/1' },
+    { key: 'hiddenblog:2', id: '2', blog: 'hiddenblog', ts: base - 60, tags: [], tagsRaw: [], images: ['https://img.example/h2.jpg'], postUrl: 'https://hiddenblog.tumblr.com/post/2' },
+  ]);
+  await seedStore(page, 'scanState', [{ blog: 'hiddenblog', title: 'Hidden', nextHref: null, done: true, fetched: 10, stored: 2, totalPosts: 10, updatedAt: Date.now() }]);
+
+  await page.click('#tlc-panel .tlc-tab:has-text("Help")');
+  const help = await page.evaluate(() => ({
+    title: document.querySelector('#tlc-panel h2').textContent,
+    text: document.getElementById('tlc-help').innerText,
+    visible: !!document.getElementById('tlc-help').offsetParent,
+  }));
+  ok(help.visible && help.title === 'Help & bug reports', `I: Help tab opens (got ${JSON.stringify([help.visible, help.title])})`);
+  ok(/github\.com\/Amicolinux\/tumblr-likes-calendar\/issues/.test(help.text) && /amicolinux@gmx\.us/.test(help.text) && /GitHub account/.test(help.text),
+    'I: Help tab invites to report bugs via GitHub issue or email');
+
+  const [dl] = await Promise.all([page.waitForEvent('download', { timeout: 8000 }), page.click('button:has-text("Download report")')]);
+  const name = dl.suggestedFilename();
+  const txt = fs.readFileSync(await dl.path(), 'utf8');
+  ok(/^tumblr-likes-calendar-report-\d{8}-\d{4}\.txt$/.test(name), `I: report file name (got ${name})`);
+  ok(txt.includes(`Extension version: ${MANIFEST.version}`), 'I: report has the extension version');
+  ok(/Database:\s+TumblrLikesCalendar, version 2 \(expected 2\)/.test(txt), 'I: report has the DB version');
+  ok(/posts:\s+3 records/.test(txt) && /followed:\s+2 records/.test(txt) && /scanState:\s+1 record\b/.test(txt) && /meta:\s+1 record\b/.test(txt),
+    'I: report has per-store counts (' + (txt.match(/^ {2}\w+:.*$/gm) || []).join(' | ') + ')');
+  ok(/Likes stored:\s+3/.test(txt) && /Blogs with state:\s+1 \(1 complete, 0 partial/.test(txt) && /Images kept:\s+2/.test(txt), 'I: report has likes summary and scan state');
+  ok(/\[Errors this session\] \(0\)\nnone/.test(txt), 'I: report lists no errors when there were none');
+  const leaks = ['secretblog', 'otherblog', 'secrettag', 'hiddenblog', 'hiddentag', 'img.example', 'tumblr.com/post'].filter((w) => txt.includes(w));
+  ok(leaks.length === 0, `I: report contains no blog names, tags or post URLs (found ${JSON.stringify(leaks)})`);
+  const shown = await page.evaluate(() => { const t = document.querySelector('#tlc-help textarea'); return t && t.offsetParent ? t.value : null; });
+  ok(shown === txt, 'I: the downloaded report is also shown in the panel');
+  const strayLinks = await page.evaluate(() => [...document.querySelectorAll('a[download]')].length);
+  ok(strayLinks === 0, `I: no leftover download link in the page (got ${strayLinks})`);
+
+  ok(errs.length === 0, 'I: no page errors (' + JSON.stringify(errs.slice(0, 2)) + ')');
+  await ctx.close();
+}
+
+// ---- J) robustness: apiGet in the likes scan, error log, gallery Loading… ---
+async function robustness(browser) {
+  const base = Math.floor(NOW.getTime() / 1000) - 3600;
+  const posts = [post(8501, base, 'ja', ['x']), post(8502, base - 60, 'jb', ['x']), post(8503, base - 120, 'jc', ['x'])];
+  const ctx = await newCtx(browser, 'Europe/Rome');
+  const page = await ctx.newPage();
+  const errs = [];
+  page.on('pageerror', (e) => errs.push(String(e)));
+  await page.addInitScript((posts) => {
+    window.__tlcCalls = 0;
+    window.__tlcMode = 'ok';
+    window.tumblr = { apiFetch: async () => {
+      window.__tlcCalls++;
+      if (window.__tlcMode === '401') {
+        throw Object.assign(new Error('Unauthorized: https://api.tumblr.com/v2/blog/secretname/posts'), { status: 401 });
+      }
+      if (window.__tlcMode === '429once') {
+        window.__tlcMode = 'ok';
+        throw Object.assign(new Error('Too Many Requests'), { status: 429 });
+      }
+      return { response: { likedPosts: posts } };
+    } };
+  }, posts);
+  await page.goto('https://www.tumblr.com/likes');
+  await page.addScriptTag({ content: JS });
+  await page.click('#tlc-launcher');
+
+  // 401: no retry, immediate error with a session hint.
+  await page.evaluate(() => { window.__tlcMode = '401'; window.__tlcCalls = 0; });
+  const t0 = Date.now();
+  await page.click('button:has-text("Refresh likes")');
+  await page.waitForFunction(() => /Error while fetching likes/.test(document.body.textContent), null, { timeout: 10000 });
+  const ms = Date.now() - t0;
+  const r401 = await page.evaluate(() => ({ calls: window.__tlcCalls, err: document.querySelector('#tlc-panel .tlc-err').textContent }));
+  ok(r401.calls === 1, `J: 401 is not retried (apiFetch calls: ${r401.calls})`);
+  ok(ms < 800, `J: 401 fails at once, no backoff (${ms} ms)`);
+  ok(/session seems to have expired/.test(r401.err) && /Help/.test(r401.err), `J: 401 error explains the expired session (got "${r401.err}")`);
+
+  // The error lands in the diagnostic report, scrubbed of the URL / blog name.
+  await page.click('#tlc-panel .tlc-tab:has-text("Help")');
+  await page.click('button:has-text("Show report")');
+  await page.waitForFunction(() => /Errors this session/.test((document.querySelector('#tlc-help textarea') || {}).value || ''), null, { timeout: 5000 });
+  const rep = await page.evaluate(() => document.querySelector('#tlc-help textarea').value);
+  ok(/likes refresh \[HTTP 401\]: Unauthorized: <url>/.test(rep), 'J: report logs the 401 with its status (' + (rep.match(/^.*likes refresh.*$/m) || ['none'])[0] + ')');
+  ok(!rep.includes('secretname') && !rep.includes('api.tumblr.com'), 'J: URL and blog name scrubbed from the logged error');
+
+  // 429 once: retried with backoff, then the scan succeeds.
+  await page.click('#tlc-panel .tlc-tab:has-text("Calendar")');
+  await page.evaluate(() => { window.__tlcMode = '429once'; window.__tlcCalls = 0; });
+  await page.click('button:has-text("Refresh likes")');
+  await page.waitForFunction(() => { const s = document.querySelector('#tlc-panel .tlc-sub'); return s && /likes total/.test(s.textContent); }, null, { timeout: 10000 });
+  const r429 = await page.evaluate(() => ({ calls: window.__tlcCalls, sub: document.querySelector('#tlc-panel .tlc-sub').textContent }));
+  ok(r429.calls === 2 && /^3 likes total/.test(r429.sub), `J: 429 retried, scan completes (calls ${r429.calls}, "${r429.sub.slice(0, 20)}")`);
+
+  // Gallery: "Loading…" while a filter loads, empty grid, then the result.
+  await page.click('button:has-text("Gallery")');
+  await page.waitForFunction(() => /^3 liked images/.test(document.getElementById('tlc-gallery-note').textContent), null, { timeout: 8000 });
+  await installSlowGetAll(page);
+  const loading = await page.evaluate(() => {
+    window.__tlcSlowNext = 800;
+    const input = document.querySelector('.tlc-gallery-bar input');
+    input.value = 'blog:jb';
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    return { note: document.getElementById('tlc-gallery-note').textContent, cells: document.querySelectorAll('.tlc-gi-abs').length };
+  });
+  ok(/^Loading/.test(loading.note) && loading.cells === 0, `J: gallery shows "Loading…" and no stale cells while filtering (got ${JSON.stringify(loading)})`);
+  await page.waitForFunction(() => /^1 liked image matching/.test(document.getElementById('tlc-gallery-note').textContent), null, { timeout: 5000 });
+  ok(true, 'J: gallery note switches from Loading to the result');
+
+  ok(errs.length === 0, 'J: no page errors (' + JSON.stringify(errs.slice(0, 2)) + ')');
+  await ctx.close();
+}
+
 (async () => {
   console.log(`Simulated today: ${NOW.toISOString().slice(0, 10)}${process.env.TLC_TODAY ? ' (TLC_TODAY)' : ''}`);
   const browser = await chromium.launch({ headless: true });
@@ -685,6 +975,10 @@ async function minors(browser) {
     await races(browser);
     await galleryRace(browser);
     await minors(browser);
+    await followedCalendar(browser, 'Europe/Rome');
+    await followedCalendar(browser, 'America/New_York');
+    await helpReport(browser);
+    await robustness(browser);
     await dst(browser);
   } finally {
     await browser.close();

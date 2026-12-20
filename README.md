@@ -31,6 +31,9 @@ Tag search: type a tag (or click one of your most-used tags) to list every like 
 Blog search: type blog:name, or click a blog name in any result, to list every like from that blog.
 Gallery of your liked images: a virtualized thumbnail grid that stays fast even with tens of thousands of likes, with an in-place filter by tag or blog:name and a year/month rail to jump straight to any period.
 Followed blogs tab: indexes the original image posts of the blogs you follow and lets you search them by tag. The download is manual, can cover all blogs or only the ones you pick, and resumes where it stopped.
+Post calendar for followed blogs: a heatmap of the downloaded posts by the date they were posted; click a day to see its posts with thumbnails.
+Every post in a list has an "Open on Tumblr ↗" link to the post itself.
+Help tab: how to report a bug, plus a diagnostic report you can download or copy (built locally, never sent anywhere, no tags, blog names or post links in it).
 Fast: your data is cached locally after the first scan.
 Privacy
 
@@ -59,7 +62,7 @@ Firefox 128 or later, or Chrome 111 or later.
 
 Found a bug?
 
-Please open an issue on GitHub: https://github.com/Amicolinux/tumblr-likes-calendar/issues — or write to amicolinux@gmx.us. Mention your browser and version, the extension version, and what you did before the problem appeared.
+Please open an issue on GitHub: https://github.com/Amicolinux/tumblr-likes-calendar/issues — or, if you have no GitHub account, write to amicolinux@gmx.us. Describe what you did before the problem appeared and attach the diagnostic report from the extension's ❓ Help tab (⬇ Download report): it includes your browser and extension version.
 
 Contributing
 
