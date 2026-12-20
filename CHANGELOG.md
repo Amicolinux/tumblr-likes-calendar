@@ -22,6 +22,9 @@ All notable changes to Tumblr Likes Calendar.
   message if your Tumblr session has expired.
 - Image and post addresses are checked when they are saved, not only when
   they are shown.
+- Large libraries are read in batches: the Post calendar, tag suggestions and
+  the gallery no longer fail with "The serialized value is too large" when
+  hundreds of thousands of followed-blog posts are downloaded.
 
 ## 0.4.1 — 2026-11-26
 

@@ -92,7 +92,16 @@ si leggono nel codice; tutti paginano con `response.links.next.href`.
    `/likes?before=` o `/likes?after=` (lo verifica `tests/e2e.cjs`).
 4. **~11k like: niente cursori riga-per-riga.** `openCursor`/`openKeyCursor` con
    `continue()` sparano decine di migliaia di eventi e **congelano il tab**. Usa
-   **`getAll()` / `getAllKeys()`** (un round-trip) e itera in memoria.
+   **`getAll()` / `getAllKeys()`** e itera in memoria — ma `getAll()` va bene
+   solo per letture **bounded o moderate** (un giorno, un tag, un blog, lo
+   `scanState`). Un `getAll()` dell'**INTERO store** è un solo messaggio
+   structured-clone con un tetto (~246 MiB in Firefox): collaudo 0.5.0, `followed`
+   con 328k post (~601 MB) → "The serialized value is too large (size=330111576,
+   max=257949696)". Gli store che possono crescere (`followed`, e per sicurezza
+   `posts`) si leggono **a pagine per chiave primaria** con
+   `forEachRecordPaged(store, PAGE_READ_BATCH, fn)` (`getAll(lowerBound(ultimaChiave,
+   true), 5000)`): mai `getAll()` senza range né count su quegli store
+   (lo verifica il test K).
 5. **URL esterni: filtra ma accetta i protocol-relative.** `isHttpUrl`
    (`/^(https?:)?\/\//i`) si applica sia nel parsing (`extractImages`,
    `parsePostUrl`: un `postUrl` non sicuro diventa `''`, non il fallback) sia
@@ -143,6 +152,7 @@ opzionalmente following + post dei blog) e la pagina `/likes`. Gruppi:
 - **H** "Post calendar" dei seguiti (Rome + New_York): niente collisioni né giorno settimana sbagliato, niente griglia 1970 per `ts` 0, lista del giorno locale con "Open on Tumblr ↗", nessuna navigazione/cursore, gara tra giorni.
 - **I** scheda Help: link issue/email, report scaricato (versione = manifest, conteggi store, scan state) senza nomi blog/tag/URL.
 - **J** `apiGet`: 401 non ritentato, 429 ritentato nello scan like; errore nel report (URL ripuliti); galleria "Loading…".
+- **K** letture paginate (trappola #4): spia su `getAll()`, nessuna chiamata senza range+count su `posts`/`followed`; 12.345 seguiti pesanti (3 pagine) e 10.000 like (multiplo esatto del batch) contati per intero; un tag presente solo nell'ultima pagina compare nei suggerimenti.
 
 La heatmap dei seguiti si disegna **solo** quando si apre "Post calendar": se
 fosse nel DOM da subito, i test B (che contano tutte le `.tlc-cell` del pannello)

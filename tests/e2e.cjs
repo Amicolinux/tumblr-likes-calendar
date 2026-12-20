@@ -18,6 +18,9 @@
 //      counts, scan state) with no tags / blog names / URLs in it;
 //   J) apiGet: 401 not retried, 429 retried in the likes scan; error log in the
 //      report; gallery "Loading…" state.
+//   K) whole-store reads are PAGED: no getAll() without range+count on
+//      posts/followed (a single one overflowed Firefox's ~246 MiB structured-
+//      clone cap with 328k followed posts), exact totals across page borders.
 const { chromium } = require('playwright');
 const fs = require('fs');
 const path = require('path');
@@ -965,6 +968,91 @@ async function robustness(browser) {
   await ctx.close();
 }
 
+// ---- K) paged whole-store reads (serialization cap) -------------------------
+async function pagedReads(browser) {
+  const LN = 10000;                    // likes: an exact multiple of the 5000 batch
+  const FN = 12345;                    // followed: 3 pages, the last one partial
+  const base = Math.floor(NOW.getTime() / 1000) - 3600;
+  const posts = [];
+  // Keys sort as strings ("pl9:…" last), so the "zz-lastpage" tag exists only
+  // on the LAST page: it shows up in suggestions only if every page was read.
+  for (let i = 0; i < LN; i++) posts.push(post(300000 + i, base - i * 900, 'pl' + (i % 40), i % 40 === 9 ? ['lt' + (i % 30), 'zz-lastpage'] : ['lt' + (i % 30)]));
+  const ctx = await newCtx(browser, 'Europe/Rome');
+  const page = await ctx.newPage();
+  const errs = [];
+  page.on('pageerror', (e) => errs.push(String(e)));
+  await scan(page, posts, 2000);
+
+  // Heavy followed records (~2 KB summary each), seeded in chunks.
+  const pad = 'x'.repeat(2000);
+  for (let start = 0; start < FN; start += 3000) {
+    const recs = [];
+    for (let i = start; i < Math.min(FN, start + 3000); i++) {
+      const blog = 'pf' + (i % 60), tags = i % 60 === 9 ? ['pt' + (i % 45), 'zz-lastpage'] : ['pt' + (i % 45)];   // "pf9:…" = last page
+      recs.push({ key: `${blog}:${400000 + i}`, id: String(400000 + i), blog, ts: base - i * 1200, tags, tagsRaw: tags,
+        images: [`https://img.example/p${i}.jpg`], postUrl: `https://${blog}.tumblr.com/post/${400000 + i}`, summary: pad });
+    }
+    await seedStore(page, 'followed', recs);
+  }
+
+  // Spy every getAll(): record store, whether it had a range, and the count.
+  await page.evaluate(() => {
+    window.__tlcGetAll = [];
+    for (const P of [IDBObjectStore.prototype, IDBIndex.prototype]) {
+      const orig = P.getAll;
+      P.getAll = function (query, count) {
+        const store = this instanceof IDBIndex ? this.objectStore.name : this.name;
+        window.__tlcGetAll.push({ store, index: this instanceof IDBIndex, ranged: query != null, count: count || 0 });
+        return orig.apply(this, arguments);
+      };
+    }
+  });
+  const unbounded = () => page.evaluate(() => window.__tlcGetAll.filter((c) => !c.ranged && !c.count && (c.store === 'posts' || c.store === 'followed')));
+  const reset = () => page.evaluate(() => { window.__tlcGetAll = []; });
+
+  // Followed post calendar.
+  await page.click('button:has-text("Followed blogs")');
+  await page.click('button:has-text("Post calendar")');
+  await page.waitForFunction(() => [...document.querySelectorAll('#tlc-panel .tlc-sub')].some((e) => e.offsetParent && /indexed posts?, by the date/.test(e.textContent)), null, { timeout: 20000 });
+  const heat = await page.evaluate(() => ({
+    note: [...document.querySelectorAll('#tlc-panel .tlc-sub')].find((e) => e.offsetParent && /indexed post/.test(e.textContent)).textContent,
+    calls: window.__tlcGetAll.filter((c) => c.store === 'followed'),
+    errs: [...document.querySelectorAll('#tlc-panel .tlc-err')].filter((e) => e.offsetParent).map((e) => e.textContent),
+  }));
+  ok(heat.note.startsWith(`${FN} indexed posts`), `K: post calendar counts all ${FN} posts across pages (got "${heat.note.slice(0, 30)}")`);
+  ok(heat.calls.length === 3 && heat.calls.every((c) => c.count > 0 && c.count <= 5000), `K: post calendar reads followed in 3 pages of ≤5000 (got ${JSON.stringify(heat.calls)})`);
+  let ub = await unbounded();
+  ok(ub.length === 0 && heat.errs.length === 0, `K: post calendar makes no whole-store getAll() (got ${JSON.stringify(ub)}, errors ${JSON.stringify(heat.errs)})`);
+
+  // Followed tag suggestions (distinctFollowedTags).
+  await reset();
+  await page.fill('input[placeholder^="Search downloaded posts"]', 'lastpage');
+  await page.press('input[placeholder^="Search downloaded posts"]', 'Enter');
+  await page.waitForFunction(() => [...document.querySelectorAll('#tlc-panel .tlc-suggest')].some((e) => e.offsetParent), null, { timeout: 20000 });
+  const fChips = await page.evaluate(() => { const sug = [...document.querySelectorAll('#tlc-panel .tlc-suggest')].find((e) => e.offsetParent); return [...sug.nextElementSibling.querySelectorAll('.tlc-chip')].map((c) => c.textContent); });
+  ub = await unbounded();
+  ok(JSON.stringify(fChips) === '["#zz-lastpage"]', `K: followed tag suggestions include a tag found only on the last page (got ${JSON.stringify(fChips)})`);
+  ok(ub.length === 0, `K: followed tag suggestions make no whole-store getAll() (got ${JSON.stringify(ub)})`);
+
+  // Likes: gallery (likesWithImages) and tag suggestions (distinctTags).
+  await reset();
+  await page.click('#tlc-panel .tlc-tab:has-text("Calendar")');
+  await page.click('button:has-text("Gallery")');
+  await page.waitForFunction((n) => new RegExp('^' + n + ' liked images').test(document.getElementById('tlc-gallery-note').textContent), LN, { timeout: 20000 });
+  ok(true, `K: gallery shows all ${LN} likes (an exact multiple of the page size)`);
+  await page.click('button:has-text("Heatmap")');
+  await page.fill('input[placeholder^="Search likes"]', 'lastpage');
+  await page.press('input[placeholder^="Search likes"]', 'Enter');
+  await page.waitForFunction(() => document.querySelector('#tlc-panel .tlc-suggest'), null, { timeout: 20000 });
+  const lChips = await page.evaluate(() => [...document.querySelector('#tlc-panel .tlc-suggest').nextElementSibling.querySelectorAll('.tlc-chip')].map((c) => c.textContent));
+  ub = await unbounded();
+  ok(JSON.stringify(lChips) === '["#zz-lastpage"]', `K: likes tag suggestions include a tag found only on the last page (got ${JSON.stringify(lChips)})`);
+  ok(ub.length === 0, `K: likes gallery + tag suggestions make no whole-store getAll() (got ${JSON.stringify(ub)})`);
+
+  ok(errs.length === 0, 'K: no page errors (' + JSON.stringify(errs.slice(0, 2)) + ')');
+  await ctx.close();
+}
+
 (async () => {
   console.log(`Simulated today: ${NOW.toISOString().slice(0, 10)}${process.env.TLC_TODAY ? ' (TLC_TODAY)' : ''}`);
   const browser = await chromium.launch({ headless: true });
@@ -979,6 +1067,7 @@ async function robustness(browser) {
     await followedCalendar(browser, 'America/New_York');
     await helpReport(browser);
     await robustness(browser);
+    await pagedReads(browser);
     await dst(browser);
   } finally {
     await browser.close();

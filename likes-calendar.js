@@ -22,6 +22,9 @@
  *     growing pause, and stops at once if the Tumblr session has expired.
  *   - Image and post addresses are checked when they are saved, not only when
  *     they are shown.
+ *   - Big libraries are read from the local database in batches, so the post
+ *     calendar, tag suggestions and gallery keep working with hundreds of
+ *     thousands of followed-blog posts (no "serialized value is too large").
  *
  * What's new in 0.4.1:
  *   - The gallery is now virtualized: it can show ALL your liked images, not
@@ -206,7 +209,31 @@
     });
   }
 
-  // ---- likes storage (unchanged) -----------------------------------------
+  // ---- paged full-store reads --------------------------------------------
+  // A getAll() of a WHOLE store is one structured-clone message, and browsers
+  // cap its size (Firefox: ~246 MiB — "The serialized value is too large" with
+  // 328k followed posts, ~330 MB). A row-by-row cursor would freeze the tab
+  // instead (trap #4). So stores that can grow are read in pages of `batch`
+  // records by primary key: getAll(lowerBound(lastKey, open), batch). Few
+  // round-trips (11k likes = 3), and no single message is ever large.
+  const PAGE_READ_BATCH = 5000;
+  async function forEachRecordPaged(storeName, batch, fn) {
+    const db = await openDB();
+    let lower;                          // first page: no range
+    for (;;) {
+      const tx = db.transaction(storeName, 'readonly');
+      const store = tx.objectStore(storeName);
+      const keyPath = store.keyPath;    // 'key' ("blog:id", unique) for posts/followed
+      const range = lower === undefined ? null : IDBKeyRange.lowerBound(lower, true);
+      const recs = await reqDone(store.getAll(range, batch));
+      if (!recs.length) break;
+      for (const r of recs) fn(r);
+      if (recs.length < batch) break;
+      lower = recs[recs.length - 1][keyPath];
+    }
+  }
+
+  // ---- likes storage -----------------------------------------
   async function getMeta() {
     const db = await openDB();
     const tx = db.transaction(STORE_META, 'readonly');
@@ -267,13 +294,14 @@
   }
 
   // Newest-first liked posts that have at least one image, up to `limit`.
-  // One getAll() round-trip + in-memory filter/sort: a row-by-row cursor fires
-  // one event per like and freezes the tab with ~11k likes (CLAUDE.md trap #4).
+  // Paged getAll() + in-memory filter/sort: a row-by-row cursor fires one event
+  // per like and freezes the tab (trap #4); one whole-store getAll() can exceed
+  // the serialization cap on a big library.
   async function likesWithImages(limit) {
-    const db = await openDB();
-    const tx = db.transaction(STORE_POSTS, 'readonly');
-    const all = await reqDone(tx.objectStore(STORE_POSTS).getAll());
-    const out = all.filter((r) => r && r.images && r.images.length);
+    const out = [];
+    await forEachRecordPaged(STORE_POSTS, PAGE_READ_BATCH, (r) => {
+      if (r && r.images && r.images.length) out.push(r);
+    });
     out.sort((a, b) => (b.ts || 0) - (a.ts || 0));
     return Number.isFinite(limit) ? out.slice(0, Math.max(0, limit)) : out;
   }
@@ -281,17 +309,14 @@
   let _distinctTags = null;
   async function distinctTags() {
     if (_distinctTags) return _distinctTags;
-    // One getAll() round-trip, tags collected in memory: a key cursor on the
-    // multiEntry 'tags' index fires one event per (tag, like) pair (trap #4).
+    // Paged getAll(), tags collected in memory: a key cursor on the multiEntry
+    // 'tags' index fires one event per (tag, like) pair (trap #4).
     // (index.getAllKeys() would return primary keys, not the tags.)
-    const db = await openDB();
-    const tx = db.transaction(STORE_POSTS, 'readonly');
-    const all = await reqDone(tx.objectStore(STORE_POSTS).getAll());
     const set = new Set();
-    for (const r of all) {
-      if (!r || !Array.isArray(r.tags)) continue;
+    await forEachRecordPaged(STORE_POSTS, PAGE_READ_BATCH, (r) => {
+      if (!r || !Array.isArray(r.tags)) return;
       for (const t of r.tags) if (typeof t === 'string' && t) set.add(t);
-    }
+    });
     _distinctTags = Array.from(set).sort();
     return _distinctTags;
   }
@@ -328,38 +353,35 @@
   let _distinctFollowedTags = null;
   async function distinctFollowedTags() {
     if (_distinctFollowedTags) return _distinctFollowedTags;
-    // Same as distinctTags(): one getAll() + in-memory Set, no key cursor (trap #4).
-    const db = await openDB();
-    const tx = db.transaction(STORE_FOLLOWED, 'readonly');
-    const all = await reqDone(tx.objectStore(STORE_FOLLOWED).getAll());
+    // Same as distinctTags(): paged getAll() + in-memory Set, no key cursor
+    // (trap #4). The followed store reaches hundreds of thousands of posts: a
+    // single whole-store getAll() overflows the serialization cap there.
     const set = new Set();
-    for (const r of all) {
-      if (!r || !Array.isArray(r.tags)) continue;
+    await forEachRecordPaged(STORE_FOLLOWED, PAGE_READ_BATCH, (r) => {
+      if (!r || !Array.isArray(r.tags)) return;
       for (const t of r.tags) if (typeof t === 'string' && t) set.add(t);
-    }
+    });
     _distinctFollowedTags = Array.from(set).sort();
     return _distinctFollowedTags;
   }
 
   // Heatmap data for the followed-blogs store, shaped like the likes meta
-  // ({total, counts, minTs, maxTs}). One getAll() + in-memory bucketing by
-  // LOCAL day (traps #2 and #4). Records without a usable timestamp (ts 0)
-  // are left out: they would otherwise open a 1970 grid.
+  // ({total, counts, minTs, maxTs}). Paged getAll() + in-memory bucketing by
+  // LOCAL day (traps #2 and #4): one whole-store getAll() failed live with
+  // 328k posts ("The serialized value is too large"). Records without a
+  // usable timestamp (ts 0) are left out: they would otherwise open a 1970 grid.
   async function followedHeatmapData() {
-    const db = await openDB();
-    const tx = db.transaction(STORE_FOLLOWED, 'readonly');
-    const all = await reqDone(tx.objectStore(STORE_FOLLOWED).getAll());
     const counts = Object.create(null);
     let total = 0, minTs = Infinity, maxTs = -Infinity;
-    for (const r of all) {
+    await forEachRecordPaged(STORE_FOLLOWED, PAGE_READ_BATCH, (r) => {
       const ts = r && Number(r.ts);
-      if (!ts || !isFinite(ts) || ts <= 0) continue;
+      if (!ts || !isFinite(ts) || ts <= 0) return;
       const k = dayKey(new Date(ts * 1000));
       counts[k] = (counts[k] || 0) + 1;
       total += 1;
       if (ts < minTs) minTs = ts;
       if (ts > maxTs) maxTs = ts;
-    }
+    });
     return { total, counts, minTs: total ? minTs : null, maxTs: total ? maxTs : null };
   }
 
@@ -386,6 +408,8 @@
     tx.objectStore(STORE_SCAN).put(state);
     await txDone(tx);
   }
+  // Whole-store getAll() is fine here: one small record per followed blog, so
+  // it is bounded by the size of the following list, not by the posts.
   async function getAllScanState() {
     const db = await openDB();
     const tx = db.transaction(STORE_SCAN, 'readonly');
