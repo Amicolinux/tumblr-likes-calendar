@@ -43,8 +43,9 @@ le due varianti.
 
 Per rilasciare una versione:
 
-1. Bump **`version`** in `manifest.json` + aggiorna il commento "What's new" in
-   testa a `likes-calendar.js`.
+1. Bump **`version`** in `manifest.json` **e** `TLC_VERSION` in `likes-calendar.js`
+   (lo script in world MAIN non può leggere il manifest; il test I li confronta),
+   + aggiorna il commento "What's new" in testa al JS e `CHANGELOG.md`.
 2. `./build.sh` → `dist/firefox.zip` e `dist/chrome.zip`.
 
 Niente bundler, niente minificazione (AMO/Chrome vogliono sorgente leggibile).
@@ -84,15 +85,29 @@ si leggono nel codice; tutti paginano con `response.links.next.href`.
    `/likes?after=<ts>` si fissano su un giorno: Tumblr impagina dal più recente
    in giù e, finito il caricamento, la sua app reimpagina → arrivi a un giorno
    successivo (collaudo 0.4.1: `?after=` del 19 ott → mostrato il 24 ott). Il
-   clic sul giorno mostra i like **nel pannello** (da IndexedDB). Niente
+   clic sul giorno mostra i like **nel pannello** (da IndexedDB); vale anche
+   per il "Post calendar" dei seguiti. L'unico link a Tumblr è
+   "Open on Tumblr ↗" sul **singolo post** (`postUrl`). Niente
    `location.assign`/`location.href`/`window.open` né link `<a>` verso
    `/likes?before=` o `/likes?after=` (lo verifica `tests/e2e.cjs`).
 4. **~11k like: niente cursori riga-per-riga.** `openCursor`/`openKeyCursor` con
    `continue()` sparano decine di migliaia di eventi e **congelano il tab**. Usa
-   **`getAll()` / `getAllKeys()`** (un round-trip) e itera in memoria.
-5. **URL esterni: filtra ma accetta i protocol-relative.** Prima di `img.src`/
-   `href`, valida con `/^(https?:)?\/\//i`: blocca `javascript:`/`data:` ma
+   **`getAll()` / `getAllKeys()`** e itera in memoria — ma `getAll()` va bene
+   solo per letture **bounded o moderate** (un giorno, un tag, un blog, lo
+   `scanState`). Un `getAll()` dell'**INTERO store** è un solo messaggio
+   structured-clone con un tetto (~246 MiB in Firefox): collaudo 0.5.0, `followed`
+   con 328k post (~601 MB) → "The serialized value is too large (size=330111576,
+   max=257949696)". Gli store che possono crescere (`followed`, e per sicurezza
+   `posts`) si leggono **a pagine per chiave primaria** con
+   `forEachRecordPaged(store, PAGE_READ_BATCH, fn)` (`getAll(lowerBound(ultimaChiave,
+   true), 5000)`): mai `getAll()` senza range né count su quegli store
+   (lo verifica il test K).
+5. **URL esterni: filtra ma accetta i protocol-relative.** `isHttpUrl`
+   (`/^(https?:)?\/\//i`) si applica sia nel parsing (`extractImages`,
+   `parsePostUrl`: un `postUrl` non sicuro diventa `''`, non il fallback) sia
+   prima di `img.src`/`href` (`safeUrl`): blocca `javascript:`/`data:` ma
    **accetta `//host/...`** (una regex più stretta scarterebbe URL Tumblr con `//`).
+   Eccezione: i due link fissi della scheda Help (`#tlc-help`, issues + `mailto:`).
 6. **Nomi blog case-sensitive.** L'indice `blog` distingue maiuscole/minuscole
    (la UI avvisa). Non normalizzare i nomi blog a lowercase (romperesti `key`).
 7. **Galleria virtualizzata.** Disegna **solo le righe visibili** (windowing +
@@ -134,6 +149,14 @@ opzionalmente following + post dei blog) e la pagina `/likes`. Gruppi:
 - **E** ricerche rapide in sequenza (giorno/blog/tag, scheda seguiti, Count posts): solo l'ultima mostra risultati.
 - **F** filtri galleria rapidi in sequenza: nota e griglia del filtro più recente.
 - **G** pulsanti Heatmap/Gallery, `blog:` senza nome, clic su tag mostrato.
+- **H** "Post calendar" dei seguiti (Rome + New_York): niente collisioni né giorno settimana sbagliato, niente griglia 1970 per `ts` 0, lista del giorno locale con "Open on Tumblr ↗", nessuna navigazione/cursore, gara tra giorni.
+- **I** scheda Help: link issue/email, report scaricato (versione = manifest, conteggi store, scan state) senza nomi blog/tag/URL.
+- **J** `apiGet`: 401 non ritentato, 429 ritentato nello scan like; errore nel report (URL ripuliti); galleria "Loading…".
+- **K** letture paginate (trappola #4): spia su `getAll()`, nessuna chiamata senza range+count su `posts`/`followed`; 12.345 seguiti pesanti (3 pagine) e 10.000 like (multiplo esatto del batch) contati per intero; un tag presente solo nell'ultima pagina compare nei suggerimenti.
+
+La heatmap dei seguiti si disegna **solo** quando si apre "Post calendar": se
+fosse nel DOM da subito, i test B (che contano tutte le `.tlc-cell` del pannello)
+vedrebbero collisioni fra le due griglie.
 
 Helper: `installSlowGetAll(page)` rende lenta la prossima `getAll()` (gare
 deterministiche); `TLC_TODAY` fissa la data. Sintassi: `node --check likes-calendar.js`.
@@ -142,6 +165,5 @@ deterministiche); `TLC_TODAY` fissa la data. Sintassi: `node --check likes-calen
 
 - Repo pubblico `github.com/Amicolinux/tumblr-likes-calendar` (org Amicolinux,
   commit da `daltanious78`), GPLv3; su Firefox AMO + Chrome Web Store.
-- Questo file descrive la **0.4.1**: committalo **insieme** alla 0.4.1, non prima
-  (il repo pubblico è alla 0.3.0).
+- Questo file descrive la **0.5.0** (in sviluppo; la 0.4.1 è su main).
 - La **roadmap delle feature è privata**: non annunciarla nei post pubblici.

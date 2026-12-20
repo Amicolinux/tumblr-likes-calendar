@@ -2,6 +2,30 @@
 
 All notable changes to Tumblr Likes Calendar.
 
+## 0.5.0 — unreleased
+
+- Followed blogs get their own heatmap calendar: "📆 Post calendar" on the
+  Followed blogs tab shows the downloaded posts by the date they were posted,
+  one grid per year. Click a day to list that day's posts, with thumbnails,
+  right in the panel.
+- Every post in a day list now has an "Open on Tumblr ↗" link to the post
+  (it was "Open"). Clicking a day still lists it in the panel: Tumblr has no
+  reliable address for a whole day of likes.
+- New "❓ Help" tab: how to report a bug (GitHub issue, or email if you have no
+  GitHub account) and a diagnostic report to download or copy. The report is
+  built locally and never sent anywhere; it has versions, record counts, scan
+  progress and this session's errors, but no tags, blog names or post links.
+- The gallery says "Loading…" while it loads and ignores a filter that has
+  already been replaced by a newer one.
+- Refreshing your likes now retries temporary errors (such as rate limits)
+  with a growing pause instead of stopping, and stops at once with a clear
+  message if your Tumblr session has expired.
+- Image and post addresses are checked when they are saved, not only when
+  they are shown.
+- Large libraries are read in batches: the Post calendar, tag suggestions and
+  the gallery no longer fail with "The serialized value is too large" when
+  hundreds of thousands of followed-blog posts are downloaded.
+
 ## 0.4.1 — 2026-11-26
 
 - The gallery is now virtualized: it can show all your liked images, not just
